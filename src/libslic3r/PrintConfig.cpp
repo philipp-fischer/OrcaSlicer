@@ -194,6 +194,12 @@ static t_config_enum_values s_keys_map_FuzzySkinMode {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(FuzzySkinMode)
 
+static t_config_enum_values s_keys_map_RandomEdgeHoleMode {
+    { "full_hole", int(RandomEdgeHoleMode::FullHole) },
+    { "cut_walls", int(RandomEdgeHoleMode::CutWalls) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RandomEdgeHoleMode)
+
 static t_config_enum_values s_keys_map_InfillPattern {
     { "monotonic", ipMonotonic },
     { "monotonicline", ipMonotonicLine },
@@ -4558,6 +4564,19 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Inject a tiny circular hole inside each island by selecting a deterministic random edge and adding a hole perimeter.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("random_edge_hole_mode", coEnum);
+    def->label = L("Random edge hole - Mode");
+    def->category = L("Quality");
+    def->tooltip = L("How the random edge hole affects walls. 'Full hole' will generate wall loops around the hole. "
+                     "'Cut walls' will only cut the hole out of existing walls without generating hole walls.");
+    def->enum_keys_map = &ConfigOptionEnum<RandomEdgeHoleMode>::get_enum_values();
+    def->enum_values.push_back("full_hole");
+    def->enum_values.push_back("cut_walls");
+    def->enum_labels.push_back(L("Full hole (generate hole walls)"));
+    def->enum_labels.push_back(L("Cut walls only (no hole walls)"));
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<RandomEdgeHoleMode>(RandomEdgeHoleMode::FullHole));
 
     def = this->add("random_edge_hole_diameter", coFloat);
     def->label = L("Random edge hole - Diameter");

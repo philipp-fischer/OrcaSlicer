@@ -2391,6 +2391,7 @@ void TabPrint::build()
 
         // Experimental / debug: inject a small hole near a deterministic random edge.
         optgroup->append_single_option_line("random_edge_hole_enable");
+        optgroup->append_single_option_line("random_edge_hole_mode");
         optgroup->append_single_option_line("random_edge_hole_diameter");
         optgroup->append_single_option_line("random_edge_hole_edge_gap");
 

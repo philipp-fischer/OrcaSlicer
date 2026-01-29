@@ -118,6 +118,14 @@ enum class WallSequence {
     Count,
 };
 
+// Orca: debug/experimental - random edge hole behavior.
+enum class RandomEdgeHoleMode {
+    // Treat the injected circle as a real hole: carve into the island polygon so wall generation creates outer+inner loops around it.
+    FullHole,
+    // Cut the hole out of existing wall loops only (no dedicated hole walls).
+    CutWalls,
+};
+
 // Orca
 enum class WallDirection
 {
@@ -1115,6 +1123,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionInt, wall_loops))
     // Orca: debug/experimental - inject a small hole perimeter near a random edge.
     ((ConfigOptionBool,                 random_edge_hole_enable))
+    ((ConfigOptionEnum<RandomEdgeHoleMode>, random_edge_hole_mode))
     ((ConfigOptionFloat,                random_edge_hole_diameter))
     ((ConfigOptionFloat,                random_edge_hole_edge_gap))
     ((ConfigOptionBool, alternate_extra_wall))

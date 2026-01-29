@@ -950,9 +950,14 @@ boost::any ConfigOptionsGroup::get_config_value(const DynamicPrintConfig& config
 	wxString text_value = wxString("");
 	const ConfigOptionDef* opt = config.def()->get(opt_key);
 
+    // Defensive: if the GUI references an unknown option key (typo / not registered in PrintConfigDef),
+    // avoid dereferencing a null ConfigOptionDef and crashing on startup.
+    if (opt == nullptr)
+        return text_value;
+
     // Newly added options may be missing from older presets / project configs.
     // Ensure the option exists (created from defaults) before dereferencing config.option()/config.opt_*().
-    if (opt != nullptr && config.option(opt_key) == nullptr) {
+    if (config.option(opt_key) == nullptr) {
         const_cast<DynamicPrintConfig&>(config).option(opt_key, true);
     }
 

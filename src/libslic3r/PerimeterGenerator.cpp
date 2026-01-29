@@ -53,6 +53,88 @@ struct RandomEdgeHolePlacement
     ExPolygons hole_area;    // filled disk area used to carve infill (diff_ex)
 };
 
+static void clip_entities_by_hole(ExtrusionEntityCollection &coll, const ExPolygons &hole_area)
+{
+    if (hole_area.empty() || coll.entities.empty())
+        return;
+
+    ExtrusionEntitiesPtr new_entities;
+    new_entities.reserve(coll.entities.size());
+
+    for (ExtrusionEntity *ee : coll.entities) {
+        if (ee == nullptr)
+            continue;
+
+        if (ee->is_collection()) {
+            auto *sub = static_cast<ExtrusionEntityCollection *>(ee);
+            clip_entities_by_hole(*sub, hole_area);
+            if (sub->entities.empty())
+                delete sub;
+            else
+                new_entities.push_back(sub);
+            continue;
+        }
+
+        if (ee->is_loop()) {
+            auto *loop = static_cast<ExtrusionLoop *>(ee);
+            const int inset_idx = loop->inset_idx;
+
+            for (const ExtrusionPath &p : loop->paths) {
+                Polylines clipped = diff_pl(Polylines{p.polyline}, hole_area);
+                for (Polyline &pl : clipped) {
+                    if (!pl.is_valid())
+                        continue;
+                    auto *out_path = new ExtrusionPath(std::move(pl), p);
+                    out_path->inset_idx = inset_idx;
+                    new_entities.push_back(out_path);
+                }
+            }
+
+            delete loop;
+            continue;
+        }
+
+        if (auto *mp = dynamic_cast<ExtrusionMultiPath *>(ee); mp != nullptr) {
+            const int inset_idx = mp->inset_idx;
+            for (const ExtrusionPath &p : mp->paths) {
+                Polylines clipped = diff_pl(Polylines{p.polyline}, hole_area);
+                for (Polyline &pl : clipped) {
+                    if (!pl.is_valid())
+                        continue;
+                    auto *out_path = new ExtrusionPath(std::move(pl), p);
+                    out_path->inset_idx = inset_idx;
+                    new_entities.push_back(out_path);
+                }
+            }
+            delete mp;
+            continue;
+        }
+
+        // Fallback: treat as a single ExtrusionPath.
+        auto *path = dynamic_cast<ExtrusionPath *>(ee);
+        if (path == nullptr) {
+            // Unknown entity type, keep as-is.
+            new_entities.push_back(ee);
+            continue;
+        }
+
+        const int inset_idx = path->inset_idx;
+        ExtrusionPath template_path = *path;
+        Polylines clipped = diff_pl(Polylines{path->polyline}, hole_area);
+        delete path;
+
+        for (Polyline &pl : clipped) {
+            if (!pl.is_valid())
+                continue;
+            auto *out_path = new ExtrusionPath(std::move(pl), template_path);
+            out_path->inset_idx = inset_idx;
+            new_entities.push_back(out_path);
+        }
+    }
+
+    coll.entities = std::move(new_entities);
+}
+
 static std::optional<RandomEdgeHolePlacement> make_random_edge_hole_placement(const Polygon &island_contour,
                                                                               int            layer_id,
                                                                               size_t         island_idx,
@@ -1371,8 +1453,9 @@ void PerimeterGenerator::process_classic()
                                                                      this->config->random_edge_hole_diameter.value,
                                                                      this->config->random_edge_hole_edge_gap.value);
                     placement) {
-                    last = diff_ex(last, placement->hole_area);
                     random_edge_hole = std::move(*placement);
+                    if (this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole)
+                        last = diff_ex(last, random_edge_hole->hole_area);
                 }
             }
         }
@@ -1595,6 +1678,10 @@ void PerimeterGenerator::process_classic()
                 reorient_perimeters(entities, steep_overhang_contour, steep_overhang_hole,
                                     // Reverse internal only if the wall direction is auto
                                     this->config->overhang_reverse_internal_only && wall_direction == WallDirection::Auto);
+            }
+            if (random_edge_hole && this->config->random_edge_hole_mode == RandomEdgeHoleMode::CutWalls) {
+                // Cut the hole out of existing wall paths without generating hole walls.
+                clip_entities_by_hole(entities, random_edge_hole->hole_area);
             }
 
             // if brim will be printed, reverse the order of perimeters so that
@@ -2349,7 +2436,7 @@ void PerimeterGenerator::process_arachne()
                 random_edge_hole = make_random_edge_hole_placement(ref_contour, this->layer_id, island_idx,
                                                                    this->config->random_edge_hole_diameter.value,
                                                                    this->config->random_edge_hole_edge_gap.value);
-                if (random_edge_hole) {
+                if (random_edge_hole && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole) {
                     // Carve the hole into the outline BEFORE generating Arachne walls,
                     // so Arachne generates all wall loops around it.
                     last = diff_ex(last, random_edge_hole->hole_area);
@@ -2665,6 +2752,10 @@ void PerimeterGenerator::process_arachne()
                 reorient_perimeters(extrusion_coll, steep_overhang_contour, steep_overhang_hole,
                                     // Reverse internal only if the wall direction is auto
                                     this->config->overhang_reverse_internal_only && wall_direction == WallDirection::Auto);
+            }
+            if (random_edge_hole && this->config->random_edge_hole_mode == RandomEdgeHoleMode::CutWalls) {
+                // Cut the hole out of existing wall paths without generating hole walls.
+                clip_entities_by_hole(extrusion_coll, random_edge_hole->hole_area);
             }
             this->loops->append(extrusion_coll);
         }
