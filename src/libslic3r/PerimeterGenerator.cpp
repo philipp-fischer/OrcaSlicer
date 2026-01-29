@@ -19,6 +19,8 @@
 #include <random>
 #include <unordered_set>
 #include <thread>
+#include <atomic>
+#include <boost/log/trivial.hpp>
 #include "libslic3r/AABBTreeLines.hpp"
 #include "Print.hpp"
 static const int overhang_sampling_number = 6;
@@ -57,6 +59,14 @@ static std::optional<RandomEdgeHolePlacement> make_random_edge_hole_placement(co
                                                                               double         hole_diameter_mm,
                                                                               double         hole_edge_gap_mm)
 {
+    // Rate-limit debug logs (slicing can be multithreaded / very chatty).
+    static std::atomic<int> s_debug_logs_emitted{0};
+    auto should_log = [&]() -> bool {
+        constexpr int kMaxLogs = 50;
+        int prev = s_debug_logs_emitted.fetch_add(1, std::memory_order_relaxed);
+        return prev < kMaxLogs;
+    };
+
     if (!island_contour.is_valid())
         return std::nullopt;
     if (hole_diameter_mm <= 0.0)
@@ -107,7 +117,8 @@ static std::optional<RandomEdgeHolePlacement> make_random_edge_hole_placement(co
             continue;
 
         // Left normal to the directed edge.
-        Vec2d nL(v(1), -v(0));
+        // For a CCW contour, the left side of each directed edge points inward.
+        Vec2d nL(-v(1), v(0));
         const double n_len = nL.norm();
         if (n_len < 1e-9)
             continue;
@@ -117,9 +128,10 @@ static std::optional<RandomEdgeHolePlacement> make_random_edge_hole_placement(co
 
         const Vec2d mid = (a.cast<double>() + b.cast<double>()) * 0.5;
         const Vec2d center = mid + nL * center_offset_scaled;
+        const Point center_pt = to_point_rounded(center);
 
         Polygon candidate = circle;
-        candidate.translate(to_point_rounded(center));
+        candidate.translate(center_pt);
 
         bool ok = true;
         for (const Point &p : candidate.points) {
@@ -133,9 +145,29 @@ static std::optional<RandomEdgeHolePlacement> make_random_edge_hole_placement(co
 
         ExPolygons hole_area;
         hole_area.emplace_back(ExPolygon(candidate));
+        if (should_log()) {
+            // Use error severity so this is visible with default logging level.
+            BOOST_LOG_TRIVIAL(error)
+                << "[random_edge_hole DEBUG] placed"
+                << " layer=" << layer_id
+                << " island=" << island_idx
+                << " edge=" << i
+                << " center=(" << center_pt.x() << "," << center_pt.y() << ")"
+                << " diameter_mm=" << hole_diameter_mm
+                << " edge_gap_mm=" << hole_edge_gap_mm;
+        }
         return RandomEdgeHolePlacement{std::move(candidate), std::move(hole_area)};
     }
 
+    if (should_log()) {
+        // Use error severity so this is visible with default logging level.
+        BOOST_LOG_TRIVIAL(error)
+            << "[random_edge_hole DEBUG] failed_to_place"
+            << " layer=" << layer_id
+            << " island=" << island_idx
+            << " diameter_mm=" << hole_diameter_mm
+            << " edge_gap_mm=" << hole_edge_gap_mm;
+    }
     return std::nullopt;
 }
 
