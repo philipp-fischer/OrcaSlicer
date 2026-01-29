@@ -2389,6 +2389,11 @@ void TabPrint::build()
         option.opt.height = 15;
         optgroup->append_single_option_line(option, "quality_settings_wall_and_surfaces#small-area-flow-compensation");
 
+        // Experimental / debug: inject a small hole near a deterministic random edge.
+        optgroup->append_single_option_line("random_edge_hole_enable");
+        optgroup->append_single_option_line("random_edge_hole_diameter");
+        optgroup->append_single_option_line("random_edge_hole_edge_gap");
+
         optgroup = page->new_optgroup(L("Bridging"), L"param_bridge");
         optgroup->append_single_option_line("bridge_flow", "quality_settings_bridging#flow-ratio");
 	    optgroup->append_single_option_line("internal_bridge_flow", "quality_settings_bridging#flow-ratio");
