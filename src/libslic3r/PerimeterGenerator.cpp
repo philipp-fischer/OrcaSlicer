@@ -35,6 +35,7 @@ namespace Slic3r {
 using namespace Slic3r::Feature::FuzzySkin;
 
 namespace {
+static std::atomic<int> s_ductlink_logs_emitted{0};
 
 static uint64_t hash_combine_u64(uint64_t seed, uint64_t v)
 {
@@ -1433,32 +1434,38 @@ void PerimeterGenerator::process_classic()
         ExPolygons gaps;
         ExPolygons top_fills;
         ExPolygons fill_clip;
-        std::optional<RandomEdgeHolePlacement> random_edge_hole;
-        if (this->config->random_edge_hole_enable && !last.empty()) {
-            // Carve the hole into the island geometry BEFORE generating perimeters,
-            // so walls are generated around it like a real hole.
-            size_t best_idx  = size_t(-1);
-            double best_area = 0.0;
-            for (size_t i = 0; i < last.size(); ++i) {
-                const double a = std::abs(last[i].area());
-                if (best_idx == size_t(-1) || a > best_area) {
-                    best_idx  = i;
-                    best_area = a;
+        ExPolygons hole_area_all;
+        // Prefer planned holes from the DuctLink prepass.
+        if (this->duct_holes != nullptr && !this->duct_holes->empty() && !last.empty()) {
+            size_t holes_considered = 0;
+            size_t holes_used       = 0;
+            for (const DuctHole2D &dh : *this->duct_holes) {
+                ++holes_considered;
+                bool inside = false;
+                for (const ExPolygon &ex : last) {
+                    if (ex.contains(dh.center)) {
+                        inside = true;
+                        break;
+                    }
                 }
+                if (inside)
+                    hole_area_all.insert(hole_area_all.end(), dh.hole_area.begin(), dh.hole_area.end());
+                if (inside)
+                    ++holes_used;
             }
-            if (best_idx != size_t(-1)) {
-                Polygon ref_contour = last[best_idx].contour;
-                ref_contour.make_counter_clockwise();
-                if (auto placement = make_random_edge_hole_placement(ref_contour, this->layer_id, surface_order[order_idx],
-                                                                     this->config->random_edge_hole_diameter.value,
-                                                                     this->config->random_edge_hole_edge_gap.value);
-                    placement) {
-                    random_edge_hole = std::move(*placement);
-                    if (this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole)
-                        last = diff_ex(last, random_edge_hole->hole_area);
+            if (holes_considered > 0) {
+                if (s_ductlink_logs_emitted.fetch_add(1, std::memory_order_relaxed) < 200) {
+                    BOOST_LOG_TRIVIAL(info) << "[ductlink] classic layer=" << this->layer_id
+                                            << " surface=" << order_idx
+                                            << " holes_considered=" << holes_considered
+                                            << " holes_used=" << holes_used
+                                            << " hole_area=" << hole_area_all.size();
                 }
             }
         }
+        // NOTE: Legacy fallback intentionally removed. Holes are driven exclusively by DuctLinkPlan now.
+        if (!hole_area_all.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole)
+            last = diff_ex(last, hole_area_all);
         if (loop_number >= 0) {
             // In case no perimeters are to be generated, loop_number will equal to -1.
             std::vector<PerimeterGeneratorLoops> contours(loop_number+1);    // depth => loops
@@ -1679,9 +1686,9 @@ void PerimeterGenerator::process_classic()
                                     // Reverse internal only if the wall direction is auto
                                     this->config->overhang_reverse_internal_only && wall_direction == WallDirection::Auto);
             }
-            if (random_edge_hole && this->config->random_edge_hole_mode == RandomEdgeHoleMode::CutWalls) {
+            if (!hole_area_all.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::CutWalls) {
                 // Cut the hole out of existing wall paths without generating hole walls.
-                clip_entities_by_hole(entities, random_edge_hole->hole_area);
+                clip_entities_by_hole(entities, hole_area_all);
             }
 
             // if brim will be printed, reverse the order of perimeters so that
@@ -1897,8 +1904,8 @@ void PerimeterGenerator::process_classic()
             infill_exp = union_ex(infill_exp, offset_ex(top_infill_exp, double(top_infill_peri_overlap)));
         }
 
-        if (random_edge_hole)
-            infill_exp = diff_ex(infill_exp, random_edge_hole->hole_area);
+        if (!hole_area_all.empty())
+            infill_exp = diff_ex(infill_exp, hole_area_all);
 
         this->fill_surfaces->append(infill_exp, stInternal);
 
@@ -1919,8 +1926,8 @@ void PerimeterGenerator::process_classic()
             if (!top_fills.empty())
                 polyWithoutOverlap = union_ex(polyWithoutOverlap, top_infill_exp);
 
-            if (random_edge_hole)
-                polyWithoutOverlap = diff_ex(polyWithoutOverlap, random_edge_hole->hole_area);
+            if (!hole_area_all.empty())
+                polyWithoutOverlap = diff_ex(polyWithoutOverlap, hole_area_all);
 
             this->fill_no_overlap->insert(this->fill_no_overlap->end(), polyWithoutOverlap.begin(), polyWithoutOverlap.end());
         }
@@ -2415,34 +2422,42 @@ void PerimeterGenerator::process_arachne()
 
         Arachne::WallToolPathsParams input_params_tmp = input_params;
         
-        std::optional<RandomEdgeHolePlacement> random_edge_hole;
+        ExPolygons hole_area_all;
         Polygons last_p = to_polygons(last);
-        if (this->config->random_edge_hole_enable && !last_p.empty()) {
-            // Use the biggest CCW polygon from the generated boundary as the island contour reference.
-            size_t best_idx  = size_t(-1);
-            double best_area = 0.0;
-            for (size_t i = 0; i < last_p.size(); ++i) {
-                const double a = last_p[i].area();
-                if (a <= 0.0)
-                    continue;
-                if (best_idx == size_t(-1) || a > best_area) {
-                    best_idx  = i;
-                    best_area = a;
+        // Prefer planned holes from the DuctLink prepass.
+        if (this->duct_holes != nullptr && !this->duct_holes->empty() && !last.empty()) {
+            size_t holes_considered = 0;
+            size_t holes_used       = 0;
+            for (const DuctHole2D &dh : *this->duct_holes) {
+                ++holes_considered;
+                bool inside = false;
+                for (const ExPolygon &ex : last) {
+                    if (ex.contains(dh.center)) {
+                        inside = true;
+                        break;
+                    }
+                }
+                if (inside)
+                    hole_area_all.insert(hole_area_all.end(), dh.hole_area.begin(), dh.hole_area.end());
+                if (inside)
+                    ++holes_used;
+            }
+            if (holes_considered > 0) {
+                if (s_ductlink_logs_emitted.fetch_add(1, std::memory_order_relaxed) < 200) {
+                    BOOST_LOG_TRIVIAL(info) << "[ductlink] arachne layer=" << this->layer_id
+                                            << " island=" << island_idx
+                                            << " holes_considered=" << holes_considered
+                                            << " holes_used=" << holes_used
+                                            << " hole_area=" << hole_area_all.size();
                 }
             }
-            if (best_idx != size_t(-1)) {
-                Polygon ref_contour = last_p[best_idx];
-                ref_contour.make_counter_clockwise();
-                random_edge_hole = make_random_edge_hole_placement(ref_contour, this->layer_id, island_idx,
-                                                                   this->config->random_edge_hole_diameter.value,
-                                                                   this->config->random_edge_hole_edge_gap.value);
-                if (random_edge_hole && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole) {
-                    // Carve the hole into the outline BEFORE generating Arachne walls,
-                    // so Arachne generates all wall loops around it.
-                    last = diff_ex(last, random_edge_hole->hole_area);
-                    last_p = to_polygons(last);
-                }
-            }
+        }
+        // NOTE: Legacy fallback intentionally removed. Holes are driven exclusively by DuctLinkPlan now.
+        if (!hole_area_all.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole) {
+            // Carve the hole into the outline BEFORE generating Arachne walls,
+            // so Arachne generates all wall loops around it.
+            last = diff_ex(last, hole_area_all);
+            last_p = to_polygons(last);
         }
         Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(loop_number + 1),
                                                wall_0_inset, layer_height, input_params_tmp);
@@ -2753,9 +2768,9 @@ void PerimeterGenerator::process_arachne()
                                     // Reverse internal only if the wall direction is auto
                                     this->config->overhang_reverse_internal_only && wall_direction == WallDirection::Auto);
             }
-            if (random_edge_hole && this->config->random_edge_hole_mode == RandomEdgeHoleMode::CutWalls) {
+            if (!hole_area_all.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::CutWalls) {
                 // Cut the hole out of existing wall paths without generating hole walls.
-                clip_entities_by_hole(extrusion_coll, random_edge_hole->hole_area);
+                clip_entities_by_hole(extrusion_coll, hole_area_all);
             }
             this->loops->append(extrusion_coll);
         }
@@ -2801,8 +2816,8 @@ void PerimeterGenerator::process_arachne()
             infill_exp = union_ex(infill_exp, offset_ex(top_expolygons, double(top_inset)));
         }
 
-        if (random_edge_hole)
-            infill_exp = diff_ex(infill_exp, random_edge_hole->hole_area);
+        if (!hole_area_all.empty())
+            infill_exp = diff_ex(infill_exp, hole_area_all);
 
         this->fill_surfaces->append(infill_exp, stInternal);
 
@@ -2818,8 +2833,8 @@ void PerimeterGenerator::process_arachne()
             if (!top_expolygons.empty())
                 polyWithoutOverlap = union_ex(polyWithoutOverlap, top_expolygons);
 
-            if (random_edge_hole)
-                polyWithoutOverlap = diff_ex(polyWithoutOverlap, random_edge_hole->hole_area);
+            if (!hole_area_all.empty())
+                polyWithoutOverlap = diff_ex(polyWithoutOverlap, hole_area_all);
 
             this->fill_no_overlap->insert(this->fill_no_overlap->end(), polyWithoutOverlap.begin(), polyWithoutOverlap.end());
         }

@@ -104,6 +104,9 @@ set(lisbslic3r_sources
     CustomGCode.hpp
     CutUtils.cpp
     CutUtils.hpp
+    DuctLink.hpp
+    DuctLinkPlanner.cpp
+    DuctLinkPlanner.hpp
     EdgeGrid.cpp
     EdgeGrid.hpp
     ElephantFootCompensation.cpp

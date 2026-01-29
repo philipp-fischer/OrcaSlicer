@@ -21,11 +21,13 @@
 #include "Format/STL.hpp"
 #include "format.hpp"
 #include "AABBTreeLines.hpp"
+#include "DuctLinkPlanner.hpp"
 
 #include <float.h>
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/concurrent_vector.h>
 #include <oneapi/tbb/parallel_for.h>
+#include <atomic>
 #include <string_view>
 #include <utility>
 
@@ -73,6 +75,21 @@ using namespace std::literals;
 #endif
 
 namespace Slic3r {
+
+const std::vector<DuctHole2D> &PrintObject::duct_holes_for_layer(int layer_id) const
+{
+    const auto &holes = m_ductlink_plan.holes_for_layer(layer_id);
+    if (holes.empty()) {
+        // Help debug layer_id mismatches / empty plans without spamming logs.
+        static std::atomic<int> s_empty_layer_logs_emitted{0};
+        if (s_empty_layer_logs_emitted.fetch_add(1, std::memory_order_relaxed) < 200) {
+            BOOST_LOG_TRIVIAL(info) << "[ductlink] no holes for layer_id=" << layer_id
+                                    << " (plan_layers=" << m_ductlink_plan.holes_by_layer.size()
+                                    << " links=" << m_ductlink_plan.links.size() << ")";
+        }
+    }
+    return holes;
+}
 
 // Constructor is called from the main thread, therefore all Model / ModelObject / ModelIntance data are valid.
 PrintObject::PrintObject(Print* print, ModelObject* model_object, const Transform3d& trafo, PrintInstances&& instances) :
@@ -432,6 +449,34 @@ void PrintObject::make_perimeters()
             m_print->throw_if_canceled();
         }
         m_typed_slices = false;
+    }
+
+    // DuctLink stage: precompute all hole placements sequentially for this object.
+    // Perimeters are generated in parallel across layers, so this plan must be immutable afterwards.
+    // For now, the placement algorithm is "random edge" per island per layer.
+    if (this->num_printing_regions() > 0) {
+        const PrintRegionConfig &region_config = this->printing_region(0).config();
+        if (region_config.random_edge_hole_enable)
+            m_ductlink_plan = DuctLinkPlanner::build_random_edge_holes(m_layers, region_config, this->config(), this->print()->config());
+        else
+            m_ductlink_plan = DuctLinkPlan{};
+    } else {
+        m_ductlink_plan = DuctLinkPlan{};
+    }
+
+    // DuctLink debug logging (rate-limited, per object).
+    {
+        static std::atomic<int> s_ductlink_logs_emitted{0};
+        if (s_ductlink_logs_emitted.fetch_add(1, std::memory_order_relaxed) < 50) {
+            size_t total_holes = 0;
+            for (const auto &v : m_ductlink_plan.holes_by_layer)
+                total_holes += v.size();
+            BOOST_LOG_TRIVIAL(info) << "[ductlink] object_id=" << this->get_id()
+                                    << " layers=" << m_layers.size()
+                                    << " plan_layers=" << m_ductlink_plan.holes_by_layer.size()
+                                    << " links=" << m_ductlink_plan.links.size()
+                                    << " holes=" << total_holes;
+        }
     }
 
     // compare each layer to the one below, and mark those slices needing

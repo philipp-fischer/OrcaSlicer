@@ -8,6 +8,7 @@
 #include "Polygon.hpp"
 #include "PrintConfig.hpp"
 #include "SurfaceCollection.hpp"
+#include "DuctLink.hpp"
 
 namespace Slic3r {
 struct FuzzySkinConfig
@@ -77,6 +78,8 @@ public:
     const PrintRegionConfig     *config;
     const PrintObjectConfig     *object_config;
     const PrintConfig           *print_config;
+    // Optional precomputed holes for this layer (from DuctLink stage).
+    const std::vector<DuctHole2D> *duct_holes = nullptr;
     // Outputs:
     ExtrusionEntityCollection   *loops;
     ExtrusionEntityCollection   *gap_fill;

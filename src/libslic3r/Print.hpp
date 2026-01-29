@@ -17,6 +17,7 @@
 #include "GCode/ThumbnailData.hpp"
 #include "GCode/GCodeProcessor.hpp"
 #include "MultiMaterialSegmentation.hpp"
+#include "DuctLink.hpp"
 #include "libslic3r.h"
 
 #include <Eigen/Geometry>
@@ -437,6 +438,9 @@ public:
     // returns 0-based indices of extruders used to print the object (without brim, support and other helper extrusions)
     std::vector<unsigned int>   object_extruders() const;
 
+    // DuctLink prepass output (read-only during perimeters).
+    const std::vector<DuctHole2D> &duct_holes_for_layer(int layer_id) const;
+
     // Called by make_perimeters()
     void slice();
 
@@ -572,6 +576,9 @@ private:
     ExtrusionEntityCollection               m_skirt;
 
     PrintObject*                            m_shared_object{ nullptr };
+
+    // Precomputed plan of per-layer duct holes (built before perimeters; read-only during parallel perimeter generation).
+    DuctLinkPlan                             m_ductlink_plan;
 
     
     // SoftFever
