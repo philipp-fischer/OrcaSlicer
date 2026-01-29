@@ -1352,6 +1352,30 @@ void PerimeterGenerator::process_classic()
         ExPolygons top_fills;
         ExPolygons fill_clip;
         std::optional<RandomEdgeHolePlacement> random_edge_hole;
+        if (this->config->random_edge_hole_enable && !last.empty()) {
+            // Carve the hole into the island geometry BEFORE generating perimeters,
+            // so walls are generated around it like a real hole.
+            size_t best_idx  = size_t(-1);
+            double best_area = 0.0;
+            for (size_t i = 0; i < last.size(); ++i) {
+                const double a = std::abs(last[i].area());
+                if (best_idx == size_t(-1) || a > best_area) {
+                    best_idx  = i;
+                    best_area = a;
+                }
+            }
+            if (best_idx != size_t(-1)) {
+                Polygon ref_contour = last[best_idx].contour;
+                ref_contour.make_counter_clockwise();
+                if (auto placement = make_random_edge_hole_placement(ref_contour, this->layer_id, surface_order[order_idx],
+                                                                     this->config->random_edge_hole_diameter.value,
+                                                                     this->config->random_edge_hole_edge_gap.value);
+                    placement) {
+                    last = diff_ex(last, placement->hole_area);
+                    random_edge_hole = std::move(*placement);
+                }
+            }
+        }
         if (loop_number >= 0) {
             // In case no perimeters are to be generated, loop_number will equal to -1.
             std::vector<PerimeterGeneratorLoops> contours(loop_number+1);    // depth => loops
@@ -1563,34 +1587,6 @@ void PerimeterGenerator::process_classic()
                 // Skip steep overhang detection if wall direction is specified
                 steep_overhang_contour = true;
                 steep_overhang_hole    = true;
-            }
-
-            if (this->config->random_edge_hole_enable && !contours.front().empty()) {
-                // Pick the biggest outer contour loop as the island boundary reference.
-                size_t best_idx  = size_t(-1);
-                double best_area = 0.0;
-                for (size_t i = 0; i < contours.front().size(); ++i) {
-                    const PerimeterGeneratorLoop &loop = contours.front()[i];
-                    if (!loop.is_contour)
-                        continue;
-                    const double a = std::abs(loop.polygon.area());
-                    if (best_idx == size_t(-1) || a > best_area) {
-                        best_idx  = i;
-                        best_area = a;
-                    }
-                }
-
-                if (best_idx != size_t(-1)) {
-                    Polygon ref_contour = contours.front()[best_idx].polygon;
-                    ref_contour.make_counter_clockwise();
-                    if (auto placement = make_random_edge_hole_placement(ref_contour, this->layer_id, surface_order[order_idx],
-                                                                         this->config->random_edge_hole_diameter.value,
-                                                                         this->config->random_edge_hole_edge_gap.value);
-                        placement) {
-                        contours.front()[best_idx].children.emplace_back(placement->hole_contour, 0, false);
-                        random_edge_hole = std::move(*placement);
-                    }
-                }
             }
 
             ExtrusionEntityCollection entities = traverse_loops(*this, contours.front(), thin_walls, steep_overhang_contour, steep_overhang_hole);
@@ -2332,8 +2328,8 @@ void PerimeterGenerator::process_arachne()
 
         Arachne::WallToolPathsParams input_params_tmp = input_params;
         
-        Polygons   last_p = to_polygons(last);
         std::optional<RandomEdgeHolePlacement> random_edge_hole;
+        Polygons last_p = to_polygons(last);
         if (this->config->random_edge_hole_enable && !last_p.empty()) {
             // Use the biggest CCW polygon from the generated boundary as the island contour reference.
             size_t best_idx  = size_t(-1);
@@ -2353,6 +2349,12 @@ void PerimeterGenerator::process_arachne()
                 random_edge_hole = make_random_edge_hole_placement(ref_contour, this->layer_id, island_idx,
                                                                    this->config->random_edge_hole_diameter.value,
                                                                    this->config->random_edge_hole_edge_gap.value);
+                if (random_edge_hole) {
+                    // Carve the hole into the outline BEFORE generating Arachne walls,
+                    // so Arachne generates all wall loops around it.
+                    last = diff_ex(last, random_edge_hole->hole_area);
+                    last_p = to_polygons(last);
+                }
             }
         }
         Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(loop_number + 1),
@@ -2656,15 +2658,6 @@ void PerimeterGenerator::process_arachne()
             steep_overhang_hole    = true;
         }
         ExtrusionEntityCollection extrusion_coll = traverse_extrusions(*this, ordered_extrusions, steep_overhang_contour, steep_overhang_hole);
-        if (random_edge_hole) {
-            ExtrusionPaths hole_paths;
-            extrusion_paths_append(hole_paths, random_edge_hole->hole_contour.split_at_first_point(), erExternalPerimeter, this->ext_mm3_per_mm(),
-                                   this->ext_perimeter_flow.width(), (float)this->layer_height);
-            ExtrusionLoop hole_loop(std::move(hole_paths), elrHole);
-            hole_loop.inset_idx = 0;
-            hole_loop.make_counter_clockwise();
-            extrusion_coll.append(std::move(hole_loop));
-        }
 
         if (!extrusion_coll.empty()) {
             // All walls are counter-clockwise initially, so we don't need to reorient it if that's what we want
