@@ -1113,6 +1113,10 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat, inner_wall_speed))
     // Total number of perimeters.
     ((ConfigOptionInt, wall_loops))
+    // Orca: debug/experimental - inject a small hole perimeter near a random edge.
+    ((ConfigOptionBool,                 random_edge_hole_enable))
+    ((ConfigOptionFloat,                random_edge_hole_diameter))
+    ((ConfigOptionFloat,                random_edge_hole_edge_gap))
     ((ConfigOptionBool, alternate_extra_wall))
     ((ConfigOptionFloat, minimum_sparse_infill_area))
     ((ConfigOptionInt, solid_infill_filament))

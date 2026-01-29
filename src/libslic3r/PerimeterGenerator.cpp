@@ -15,6 +15,8 @@
 #include "Line.hpp"
 #include <cmath>
 #include <cassert>
+#include <optional>
+#include <random>
 #include <unordered_set>
 #include <thread>
 #include "libslic3r/AABBTreeLines.hpp"
@@ -29,6 +31,115 @@ static constexpr double SMALLER_EXT_INSET_OVERLAP_TOLERANCE = 0.22;
 namespace Slic3r {
     
 using namespace Slic3r::Feature::FuzzySkin;
+
+namespace {
+
+static uint64_t hash_combine_u64(uint64_t seed, uint64_t v)
+{
+    // boost::hash_combine-like.
+    return seed ^ (v + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2));
+}
+
+static Point to_point_rounded(const Vec2d &v)
+{
+    return Point(coord_t(std::llround(v(0))), coord_t(std::llround(v(1))));
+}
+
+struct RandomEdgeHolePlacement
+{
+    Polygon   hole_contour; // circle contour (CCW), representing the hole boundary
+    ExPolygons hole_area;    // filled disk area used to carve infill (diff_ex)
+};
+
+static std::optional<RandomEdgeHolePlacement> make_random_edge_hole_placement(const Polygon &island_contour,
+                                                                              int            layer_id,
+                                                                              size_t         island_idx,
+                                                                              double         hole_diameter_mm,
+                                                                              double         hole_edge_gap_mm)
+{
+    if (!island_contour.is_valid())
+        return std::nullopt;
+    if (hole_diameter_mm <= 0.0)
+        return std::nullopt;
+    if (hole_edge_gap_mm < 0.0)
+        hole_edge_gap_mm = 0.0;
+
+    const double hole_radius_mm = 0.5 * hole_diameter_mm;
+    if (hole_radius_mm <= 0.0)
+        return std::nullopt;
+
+    const double center_offset_mm = hole_edge_gap_mm + hole_radius_mm;
+    if (center_offset_mm <= 0.0)
+        return std::nullopt;
+
+    // Circle resolution: keep small but not too coarse for tiny holes.
+    const double circle_error = std::min<double>(scale_(0.02), 0.25 * scale_(hole_radius_mm));
+    Polygon      circle       = make_circle(scale_(hole_radius_mm), circle_error);
+
+    const size_t n = island_contour.points.size();
+    if (n < 3)
+        return std::nullopt;
+
+    uint64_t seed = 0;
+    seed          = hash_combine_u64(seed, uint64_t(layer_id));
+    seed          = hash_combine_u64(seed, uint64_t(island_idx));
+    // Add a stable geometric signature.
+    seed          = hash_combine_u64(seed, uint64_t(island_contour.first_point()(0)));
+    seed          = hash_combine_u64(seed, uint64_t(island_contour.first_point()(1)));
+    seed          = hash_combine_u64(seed, uint64_t(std::llround(island_contour.area())));
+
+    // Avoid the "most vexing parse" (function declaration) by using brace-init.
+    std::mt19937 rng{static_cast<uint32_t>(seed)};
+    std::uniform_int_distribution<size_t> pick_edge(0, n - 1);
+    const size_t start_edge = pick_edge(rng);
+
+    const bool contour_ccw = island_contour.is_counter_clockwise();
+    const double center_offset_scaled = double(scale_(center_offset_mm));
+
+    for (size_t attempt = 0; attempt < n; ++attempt) {
+        const size_t i = (start_edge + attempt) % n;
+        const Point  a = island_contour.points[i];
+        const Point  b = island_contour.points[(i + 1) % n];
+
+        const Vec2d v  = (b - a).cast<double>();
+        const double v_len = v.norm();
+        if (v_len < 1.0)
+            continue;
+
+        // Left normal to the directed edge.
+        Vec2d nL(v(1), -v(0));
+        const double n_len = nL.norm();
+        if (n_len < 1e-9)
+            continue;
+        nL /= n_len;
+        if (!contour_ccw)
+            nL = -nL;
+
+        const Vec2d mid = (a.cast<double>() + b.cast<double>()) * 0.5;
+        const Vec2d center = mid + nL * center_offset_scaled;
+
+        Polygon candidate = circle;
+        candidate.translate(to_point_rounded(center));
+
+        bool ok = true;
+        for (const Point &p : candidate.points) {
+            if (!island_contour.contains(p)) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok)
+            continue;
+
+        ExPolygons hole_area;
+        hole_area.emplace_back(ExPolygon(candidate));
+        return RandomEdgeHolePlacement{std::move(candidate), std::move(hole_area)};
+    }
+
+    return std::nullopt;
+}
+
+} // namespace
 
 // Hierarchy of perimeters.
 class PerimeterGeneratorLoop {
@@ -1208,6 +1319,7 @@ void PerimeterGenerator::process_classic()
         ExPolygons gaps;
         ExPolygons top_fills;
         ExPolygons fill_clip;
+        std::optional<RandomEdgeHolePlacement> random_edge_hole;
         if (loop_number >= 0) {
             // In case no perimeters are to be generated, loop_number will equal to -1.
             std::vector<PerimeterGeneratorLoops> contours(loop_number+1);    // depth => loops
@@ -1420,6 +1532,35 @@ void PerimeterGenerator::process_classic()
                 steep_overhang_contour = true;
                 steep_overhang_hole    = true;
             }
+
+            if (this->config->random_edge_hole_enable && !contours.front().empty()) {
+                // Pick the biggest outer contour loop as the island boundary reference.
+                size_t best_idx  = size_t(-1);
+                double best_area = 0.0;
+                for (size_t i = 0; i < contours.front().size(); ++i) {
+                    const PerimeterGeneratorLoop &loop = contours.front()[i];
+                    if (!loop.is_contour)
+                        continue;
+                    const double a = std::abs(loop.polygon.area());
+                    if (best_idx == size_t(-1) || a > best_area) {
+                        best_idx  = i;
+                        best_area = a;
+                    }
+                }
+
+                if (best_idx != size_t(-1)) {
+                    Polygon ref_contour = contours.front()[best_idx].polygon;
+                    ref_contour.make_counter_clockwise();
+                    if (auto placement = make_random_edge_hole_placement(ref_contour, this->layer_id, surface_order[order_idx],
+                                                                         this->config->random_edge_hole_diameter.value,
+                                                                         this->config->random_edge_hole_edge_gap.value);
+                        placement) {
+                        contours.front()[best_idx].children.emplace_back(placement->hole_contour, 0, false);
+                        random_edge_hole = std::move(*placement);
+                    }
+                }
+            }
+
             ExtrusionEntityCollection entities = traverse_loops(*this, contours.front(), thin_walls, steep_overhang_contour, steep_overhang_hole);
             // All walls are counter-clockwise initially, so we don't need to reorient it if that's what we want
             if (wall_direction != WallDirection::CounterClockwise) {
@@ -1640,6 +1781,10 @@ void PerimeterGenerator::process_classic()
         if (!top_fills.empty()) {
             infill_exp = union_ex(infill_exp, offset_ex(top_infill_exp, double(top_infill_peri_overlap)));
         }
+
+        if (random_edge_hole)
+            infill_exp = diff_ex(infill_exp, random_edge_hole->hole_area);
+
         this->fill_surfaces->append(infill_exp, stInternal);
 
         apply_extra_perimeters(infill_exp);
@@ -1658,6 +1803,10 @@ void PerimeterGenerator::process_classic()
                     double(-inset - infill_peri_overlap));
             if (!top_fills.empty())
                 polyWithoutOverlap = union_ex(polyWithoutOverlap, top_infill_exp);
+
+            if (random_edge_hole)
+                polyWithoutOverlap = diff_ex(polyWithoutOverlap, random_edge_hole->hole_area);
+
             this->fill_no_overlap->insert(this->fill_no_overlap->end(), polyWithoutOverlap.begin(), polyWithoutOverlap.end());
         }
 
@@ -2106,7 +2255,9 @@ void PerimeterGenerator::process_arachne()
     double surface_simplify_resolution = (print_config->enable_arc_fitting && !this->has_fuzzy_skin) ? 0.2 * m_scaled_resolution : m_scaled_resolution;
     // we need to process each island separately because we might have different
     // extra perimeters for each one
+    size_t arachne_island_idx = 0;
     for (const Surface& surface : all_surfaces) {
+        const size_t island_idx = arachne_island_idx++;
         coord_t bead_width_0 = ext_perimeter_spacing;
         // detect how many perimeters must be generated for this island
         int loop_number = this->config->wall_loops + surface.extra_perimeters - 1; // 0-indexed loops
@@ -2150,6 +2301,28 @@ void PerimeterGenerator::process_arachne()
         Arachne::WallToolPathsParams input_params_tmp = input_params;
         
         Polygons   last_p = to_polygons(last);
+        std::optional<RandomEdgeHolePlacement> random_edge_hole;
+        if (this->config->random_edge_hole_enable && !last_p.empty()) {
+            // Use the biggest CCW polygon from the generated boundary as the island contour reference.
+            size_t best_idx  = size_t(-1);
+            double best_area = 0.0;
+            for (size_t i = 0; i < last_p.size(); ++i) {
+                const double a = last_p[i].area();
+                if (a <= 0.0)
+                    continue;
+                if (best_idx == size_t(-1) || a > best_area) {
+                    best_idx  = i;
+                    best_area = a;
+                }
+            }
+            if (best_idx != size_t(-1)) {
+                Polygon ref_contour = last_p[best_idx];
+                ref_contour.make_counter_clockwise();
+                random_edge_hole = make_random_edge_hole_placement(ref_contour, this->layer_id, island_idx,
+                                                                   this->config->random_edge_hole_diameter.value,
+                                                                   this->config->random_edge_hole_edge_gap.value);
+            }
+        }
         Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(loop_number + 1),
                                                wall_0_inset, layer_height, input_params_tmp);
         std::vector<Arachne::VariableWidthLines>   perimeters = wallToolPaths.getToolPaths();
@@ -2450,7 +2623,18 @@ void PerimeterGenerator::process_arachne()
             steep_overhang_contour = true;
             steep_overhang_hole    = true;
         }
-        if (ExtrusionEntityCollection extrusion_coll = traverse_extrusions(*this, ordered_extrusions, steep_overhang_contour, steep_overhang_hole); !extrusion_coll.empty()) {
+        ExtrusionEntityCollection extrusion_coll = traverse_extrusions(*this, ordered_extrusions, steep_overhang_contour, steep_overhang_hole);
+        if (random_edge_hole) {
+            ExtrusionPaths hole_paths;
+            extrusion_paths_append(hole_paths, random_edge_hole->hole_contour.split_at_first_point(), erExternalPerimeter, this->ext_mm3_per_mm(),
+                                   this->ext_perimeter_flow.width(), (float)this->layer_height);
+            ExtrusionLoop hole_loop(std::move(hole_paths), elrHole);
+            hole_loop.inset_idx = 0;
+            hole_loop.make_counter_clockwise();
+            extrusion_coll.append(std::move(hole_loop));
+        }
+
+        if (!extrusion_coll.empty()) {
             // All walls are counter-clockwise initially, so we don't need to reorient it if that's what we want
             if (wall_direction != WallDirection::CounterClockwise) {
                 reorient_perimeters(extrusion_coll, steep_overhang_contour, steep_overhang_hole,
@@ -2500,6 +2684,10 @@ void PerimeterGenerator::process_arachne()
         if (!top_expolygons.empty()) {
             infill_exp = union_ex(infill_exp, offset_ex(top_expolygons, double(top_inset)));
         }
+
+        if (random_edge_hole)
+            infill_exp = diff_ex(infill_exp, random_edge_hole->hole_area);
+
         this->fill_surfaces->append(infill_exp, stInternal);
 
         apply_extra_perimeters(infill_exp);
@@ -2513,6 +2701,10 @@ void PerimeterGenerator::process_arachne()
                 float(+min_perimeter_infill_spacing / 2.));
             if (!top_expolygons.empty())
                 polyWithoutOverlap = union_ex(polyWithoutOverlap, top_expolygons);
+
+            if (random_edge_hole)
+                polyWithoutOverlap = diff_ex(polyWithoutOverlap, random_edge_hole->hole_area);
+
             this->fill_no_overlap->insert(this->fill_no_overlap->end(), polyWithoutOverlap.begin(), polyWithoutOverlap.end());
         }
     }
