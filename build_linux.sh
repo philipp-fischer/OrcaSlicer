@@ -172,8 +172,14 @@ fi
 
 echo "Changing date in version..."
 {
-    # change date in version
-    sed --in-place "s/+UNKNOWN/_$(date '+%F')/" version.inc
+    # Only update version.inc if it actually contains +UNKNOWN.
+    # sed -i may rewrite the file even when no substitution happens, which can
+    # trigger broad rebuilds due to a touched timestamp.
+    if grep -qF "+UNKNOWN" version.inc; then
+        print_and_run sed --in-place "s/+UNKNOWN/_$(date '+%F')/" version.inc
+    else
+        echo "version.inc already stamped; not modifying."
+    fi
 }
 echo "done"
 
