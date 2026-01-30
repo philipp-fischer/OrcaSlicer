@@ -454,6 +454,23 @@ void PrintObject::make_perimeters()
     // DuctLink stage: precompute all hole placements sequentially for this object.
     // Perimeters are generated in parallel across layers, so this plan must be immutable afterwards.
     // For now, the placement algorithm is "random edge" per island per layer.
+    {
+        // Help debug why the ductlink plan may be empty (rate-limited, per process).
+        static std::atomic<int> s_ductlink_region_logs_emitted{0};
+        if (s_ductlink_region_logs_emitted.fetch_add(1, std::memory_order_relaxed) < 50) {
+            BOOST_LOG_TRIVIAL(info) << "[ductlink] object_id=" << this->get_id()
+                                    << " num_printing_regions=" << this->num_printing_regions()
+                                    << " layers=" << m_layers.size();
+            for (size_t rid = 0; rid < this->num_printing_regions(); ++rid) {
+                const PrintRegionConfig &rcfg = this->printing_region(rid).config();
+                BOOST_LOG_TRIVIAL(info) << "[ductlink] object_id=" << this->get_id()
+                                        << " region_id=" << rid
+                                        << " random_edge_hole_enable=" << (rcfg.random_edge_hole_enable ? 1 : 0)
+                                        << " mode=" << rcfg.random_edge_hole_mode.serialize();
+            }
+        }
+    }
+
     if (this->num_printing_regions() > 0) {
         const PrintRegionConfig &region_config = this->printing_region(0).config();
         if (region_config.random_edge_hole_enable)
