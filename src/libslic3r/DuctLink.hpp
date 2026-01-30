@@ -4,9 +4,12 @@
 #include "Point.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace Slic3r {
+
+class Polygon;
 
 enum class DuctLinkStatus {
     Active,
@@ -43,6 +46,24 @@ public:
 
     const DuctHole2D &last_hole() const { return holes.back(); }
     int last_layer_id() const { return holes.empty() ? -1 : holes.back().layer_id; }
+
+    // Called once per layer. If the duct advances on this layer, returns the newly placed hole.
+    // The link updates its own holes/end_layer and may mark itself completed (valid/invalid).
+    std::optional<DuctHole2D> advance_on_layer(const ExPolygons               &islands,
+                                               int                            layer_id,
+                                               int                            duct_layers,
+                                               double                         hole_diameter_mm,
+                                               double                         hole_edge_gap_mm,
+                                               const std::vector<DuctHole2D> &already_placed_this_layer);
+
+    // Called when spawning a new link on a layer at a chosen center point.
+    // The link initializes itself (holes/start/end/status) and returns the created hole on success.
+    std::optional<DuctHole2D> spawn_first_hole_at(const Polygon &island_contour,
+                                                  int            layer_id,
+                                                  size_t         island_idx,
+                                                  const Point   &center,
+                                                  int            duct_layers,
+                                                  double         hole_diameter_mm);
 };
 
 // Precomputed plan for an object. Must be treated as read-only during perimeter generation.
