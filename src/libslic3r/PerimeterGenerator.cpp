@@ -54,6 +54,83 @@ struct RandomEdgeHolePlacement
     ExPolygons hole_area;    // filled disk area used to carve infill (diff_ex)
 };
 
+static double polyline_param_by_closest_point_along(const Polyline &ref, const Point &p)
+{
+    // Returns a monotonic parameter in "distance along polyline" units.
+    // Used to keep cut fragments in execution order.
+    if (ref.points.size() < 2)
+        return 0.0;
+
+    double best_d2 = std::numeric_limits<double>::infinity();
+    double best_s  = 0.0;
+
+    double s0 = 0.0;
+    for (size_t i = 0; i + 1 < ref.points.size(); ++i) {
+        const Point a = ref.points[i];
+        const Point b = ref.points[i + 1];
+        const Vec2d v = (b - a).cast<double>();
+        const double l2 = v.squaredNorm();
+        if (l2 < 1e-12) {
+            continue;
+        }
+        const Vec2d ap = (p - a).cast<double>();
+        double t = ap.dot(v) / l2;
+        if (t < 0.0)
+            t = 0.0;
+        else if (t > 1.0)
+            t = 1.0;
+        const Vec2d proj = a.cast<double>() + t * v;
+        const Vec2d d    = p.cast<double>() - proj;
+        const double d2  = d.squaredNorm();
+
+        const double seg_len = std::sqrt(l2);
+        const double s = s0 + t * seg_len;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_s  = s;
+        }
+
+        s0 += seg_len;
+    }
+
+    return best_s;
+}
+
+static void order_fragments_by_reference(const Polyline &ref, Polylines &fragments)
+{
+    if (fragments.size() <= 1)
+        return;
+
+    struct FragKey {
+        double   s;
+        size_t   idx;
+    };
+    std::vector<FragKey> keys;
+    keys.reserve(fragments.size());
+
+    for (size_t i = 0; i < fragments.size(); ++i) {
+        Polyline &pl = fragments[i];
+        if (!pl.is_valid())
+            continue;
+
+        const double s_first = polyline_param_by_closest_point_along(ref, pl.first_point());
+        const double s_last  = polyline_param_by_closest_point_along(ref, pl.last_point());
+        if (s_last + 1e-9 < s_first)
+            pl.reverse();
+
+        const double s0 = polyline_param_by_closest_point_along(ref, pl.first_point());
+        keys.push_back({s0, i});
+    }
+
+    std::stable_sort(keys.begin(), keys.end(), [](const FragKey &a, const FragKey &b) { return a.s < b.s; });
+
+    Polylines ordered;
+    ordered.reserve(keys.size());
+    for (const FragKey &k : keys)
+        ordered.push_back(std::move(fragments[k.idx]));
+    fragments = std::move(ordered);
+}
+
 static void clip_entities_by_hole(ExtrusionEntityCollection &coll, const ExPolygons &hole_area)
 {
     if (hole_area.empty() || coll.entities.empty())
@@ -82,6 +159,7 @@ static void clip_entities_by_hole(ExtrusionEntityCollection &coll, const ExPolyg
 
             for (const ExtrusionPath &p : loop->paths) {
                 Polylines clipped = diff_pl(Polylines{p.polyline}, hole_area);
+                order_fragments_by_reference(p.polyline, clipped);
                 for (Polyline &pl : clipped) {
                     if (!pl.is_valid())
                         continue;
@@ -99,6 +177,7 @@ static void clip_entities_by_hole(ExtrusionEntityCollection &coll, const ExPolyg
             const int inset_idx = mp->inset_idx;
             for (const ExtrusionPath &p : mp->paths) {
                 Polylines clipped = diff_pl(Polylines{p.polyline}, hole_area);
+                order_fragments_by_reference(p.polyline, clipped);
                 for (Polyline &pl : clipped) {
                     if (!pl.is_valid())
                         continue;
@@ -124,6 +203,7 @@ static void clip_entities_by_hole(ExtrusionEntityCollection &coll, const ExPolyg
         Polylines clipped = diff_pl(Polylines{path->polyline}, hole_area);
         delete path;
 
+        order_fragments_by_reference(template_path.polyline, clipped);
         for (Polyline &pl : clipped) {
             if (!pl.is_valid())
                 continue;
