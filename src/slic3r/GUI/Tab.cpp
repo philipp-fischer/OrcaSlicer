@@ -2394,6 +2394,8 @@ void TabPrint::build()
         optgroup->append_single_option_line("random_edge_hole_mode");
         optgroup->append_single_option_line("random_edge_hole_diameter");
         optgroup->append_single_option_line("random_edge_hole_edge_gap");
+        optgroup->append_single_option_line("random_edge_hole_duct_spawn_per_island");
+        optgroup->append_single_option_line("random_edge_hole_duct_layers");
 
         optgroup = page->new_optgroup(L("Bridging"), L"param_bridge");
         optgroup->append_single_option_line("bridge_flow", "quality_settings_bridging#flow-ratio");

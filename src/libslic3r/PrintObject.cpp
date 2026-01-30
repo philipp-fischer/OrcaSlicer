@@ -488,11 +488,25 @@ void PrintObject::make_perimeters()
             size_t total_holes = 0;
             for (const auto &v : m_ductlink_plan.holes_by_layer)
                 total_holes += v.size();
+            size_t links_active = 0;
+            size_t links_valid  = 0;
+            size_t links_invalid = 0;
+            for (const auto &link : m_ductlink_plan.links) {
+                if (link.status == DuctLinkStatus::Active)
+                    ++links_active;
+                else if (link.status == DuctLinkStatus::CompletedValid)
+                    ++links_valid;
+                else if (link.status == DuctLinkStatus::CompletedInvalid)
+                    ++links_invalid;
+            }
             BOOST_LOG_TRIVIAL(info) << "[ductlink] object_id=" << this->get_id()
                                     << " layers=" << m_layers.size()
                                     << " plan_layers=" << m_ductlink_plan.holes_by_layer.size()
                                     << " links=" << m_ductlink_plan.links.size()
-                                    << " holes=" << total_holes;
+                                    << " holes=" << total_holes
+                                    << " links_active=" << links_active
+                                    << " links_valid=" << links_valid
+                                    << " links_invalid=" << links_invalid;
         }
     }
 

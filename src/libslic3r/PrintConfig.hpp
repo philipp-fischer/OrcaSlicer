@@ -1126,6 +1126,9 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionEnum<RandomEdgeHoleMode>, random_edge_hole_mode))
     ((ConfigOptionFloat,                random_edge_hole_diameter))
     ((ConfigOptionFloat,                random_edge_hole_edge_gap))
+    // Orca: ductlinks - cross-layer continuation controls.
+    ((ConfigOptionInt,                  random_edge_hole_duct_spawn_per_island))
+    ((ConfigOptionInt,                  random_edge_hole_duct_layers))
     ((ConfigOptionBool, alternate_extra_wall))
     ((ConfigOptionFloat, minimum_sparse_infill_area))
     ((ConfigOptionInt, solid_infill_filament))

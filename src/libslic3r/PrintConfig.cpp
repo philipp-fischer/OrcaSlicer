@@ -4598,6 +4598,24 @@ void PrintConfigDef::init_fff_params()
     def->max = 50.;
     def->set_default_value(new ConfigOptionFloat(0.5));
 
+    def = this->add("random_edge_hole_duct_spawn_per_island", coInt);
+    def->label = L("Random edge hole - Duct spawn per island");
+    def->category = L("Quality");
+    def->tooltip = L("How many new ductlinks may spawn per island per layer. Each ductlink attempts to continue upward for the configured number of layers.");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 100;
+    def->set_default_value(new ConfigOptionInt(1));
+
+    def = this->add("random_edge_hole_duct_layers", coInt);
+    def->label = L("Random edge hole - Duct layers");
+    def->category = L("Quality");
+    def->tooltip = L("How many layers a ductlink should try to continue upward (including its start layer).");
+    def->mode = comAdvanced;
+    def->min = 1;
+    def->max = 10000;
+    def->set_default_value(new ConfigOptionInt(3));
+
     def = this->add("alternate_extra_wall", coBool);
     def->label = L("Alternate extra wall");
     def->category = L("Strength");

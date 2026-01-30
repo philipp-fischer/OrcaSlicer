@@ -1,10 +1,10 @@
 #include "DuctLinkPlanner.hpp"
 
-#include "ClipperUtils.hpp"
 #include "Circle.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
 
 namespace Slic3r {
@@ -26,7 +26,8 @@ static std::optional<DuctHole2D> make_random_edge_hole(const Polygon &island_con
                                                        int            layer_id,
                                                        size_t         island_idx,
                                                        double         hole_diameter_mm,
-                                                       double         hole_edge_gap_mm)
+                                                       double         hole_edge_gap_mm,
+                                                       uint64_t       seed_salt)
 {
     if (!island_contour.is_valid())
         return std::nullopt;
@@ -56,6 +57,7 @@ static std::optional<DuctHole2D> make_random_edge_hole(const Polygon &island_con
     uint64_t seed = 0;
     seed          = hash_combine_u64(seed, uint64_t(layer_id));
     seed          = hash_combine_u64(seed, uint64_t(island_idx));
+    seed          = hash_combine_u64(seed, seed_salt);
     // Add a stable geometric signature.
     seed          = hash_combine_u64(seed, uint64_t(island_contour.first_point()(0)));
     seed          = hash_combine_u64(seed, uint64_t(island_contour.first_point()(1)));
@@ -120,6 +122,156 @@ static std::optional<DuctHole2D> make_random_edge_hole(const Polygon &island_con
     return std::nullopt;
 }
 
+static uint64_t hash_combine_point(uint64_t seed, const Point &p)
+{
+    seed = hash_combine_u64(seed, uint64_t(p(0)));
+    seed = hash_combine_u64(seed, uint64_t(p(1)));
+    return seed;
+}
+
+static bool hole_overlaps_any(const Point &center,
+                              coord_t      radius,
+                              const std::vector<DuctHole2D> &placed,
+                              coord_t      extra_clearance)
+{
+    for (const DuctHole2D &h : placed) {
+        const coord_t min_dist  = coord_t(radius + h.radius + extra_clearance);
+        const double  min_dist2 = double(min_dist) * double(min_dist);
+        const Vec2d d = (h.center - center).cast<double>();
+        if (d.squaredNorm() < min_dist2)
+            return true;
+    }
+    return false;
+}
+
+static size_t pick_best_island_for_prev_center(const ExPolygons &islands, const Point &prev_center)
+{
+    // Prefer an island containing the previous center.
+    for (size_t i = 0; i < islands.size(); ++i) {
+        if (islands[i].contour.contains(prev_center))
+            return i;
+    }
+
+    // Otherwise pick closest contour by projection distance.
+    double best_d2 = std::numeric_limits<double>::infinity();
+    size_t best_i  = size_t(-1);
+    for (size_t i = 0; i < islands.size(); ++i) {
+        const Polygon &c = islands[i].contour;
+        if (!c.is_valid())
+            continue;
+        const Point  proj = c.point_projection(prev_center);
+        const Vec2d  d    = (proj - prev_center).cast<double>();
+        const double d2   = d.squaredNorm();
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_i  = i;
+        }
+    }
+    return best_i;
+}
+
+static std::optional<DuctHole2D> extend_hole_to_next_layer(const ExPolygons &islands,
+                                                           int              layer_id,
+                                                           const DuctHole2D &prev,
+                                                           double           hole_diameter_mm,
+                                                           double           hole_edge_gap_mm,
+                                                           const std::vector<DuctHole2D> &already_placed_this_layer)
+{
+    if (islands.empty())
+        return std::nullopt;
+
+    const size_t island_idx = pick_best_island_for_prev_center(islands, prev.center);
+    if (island_idx == size_t(-1) || island_idx >= islands.size())
+        return std::nullopt;
+
+    Polygon contour = islands[island_idx].contour;
+    contour.make_counter_clockwise();
+    if (!contour.is_valid())
+        return std::nullopt;
+
+    // Compute desired center by projecting previous center to boundary,
+    // then stepping inward by (edge_gap + radius).
+    const double hole_radius_mm = 0.5 * hole_diameter_mm;
+    const coord_t hole_radius_scaled = coord_t(scale_(hole_radius_mm));
+    const double center_offset_scaled = double(scale_(hole_edge_gap_mm + hole_radius_mm));
+    if (hole_radius_scaled <= 0 || center_offset_scaled <= 0.0)
+        return std::nullopt;
+
+    const Point proj = contour.point_projection(prev.center);
+
+    // Find nearest segment to the projection point to get a stable edge direction.
+    const size_t n = contour.points.size();
+    if (n < 3)
+        return std::nullopt;
+
+    double best_seg_d2 = std::numeric_limits<double>::infinity();
+    size_t best_i = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const Point a = contour.points[i];
+        const Point b = contour.points[(i + 1) % n];
+        // Distance from proj to segment (a,b) approximated by endpoint projections (cheap):
+        // Use point_projection on the 2-point polyline by comparing to endpoints and midpoint.
+        const Vec2d pa = (proj - a).cast<double>();
+        const Vec2d pb = (proj - b).cast<double>();
+        const Vec2d pm = (proj - ((a + b) / 2)).cast<double>();
+        const double d2 = std::min({pa.squaredNorm(), pb.squaredNorm(), pm.squaredNorm()});
+        if (d2 < best_seg_d2) {
+            best_seg_d2 = d2;
+            best_i      = i;
+        }
+    }
+
+    const Point a = contour.points[best_i];
+    const Point b = contour.points[(best_i + 1) % n];
+    Vec2d v = (b - a).cast<double>();
+    const double v_len = v.norm();
+    if (v_len < 1e-6)
+        return std::nullopt;
+
+    // Left normal points inward for CCW.
+    Vec2d nL(-v(1), v(0));
+    const double n_len = nL.norm();
+    if (n_len < 1e-9)
+        return std::nullopt;
+    nL /= n_len;
+
+    const Vec2d center = proj.cast<double>() + nL * center_offset_scaled;
+    const Point center_pt = to_point_rounded(center);
+
+    // Fast overlap avoidance within the layer.
+    const coord_t clearance = coord_t(scale_(0.05)); // tiny extra clearance (0.05mm)
+    if (hole_overlaps_any(center_pt, hole_radius_scaled, already_placed_this_layer, clearance))
+        return std::nullopt;
+
+    // Reuse circle construction / validation by re-seeding to make circle resolution deterministic.
+    // Build a hole via the existing make_random_edge_hole by forcing the same edge each time isn't easy,
+    // so reconstruct candidate circle and validate containment like make_random_edge_hole does.
+    const double circle_error = std::min<double>(scale_(0.02), 0.25 * double(hole_radius_scaled));
+    Polygon circle = make_circle(hole_radius_scaled, circle_error);
+    circle.translate(center_pt);
+
+    bool ok = true;
+    for (const Point &p : circle.points) {
+        if (!contour.contains(p)) {
+            ok = false;
+            break;
+        }
+    }
+    if (!ok)
+        return std::nullopt;
+
+    ExPolygons hole_area;
+    hole_area.emplace_back(ExPolygon(circle));
+
+    DuctHole2D hole;
+    hole.layer_id   = layer_id;
+    hole.island_idx = island_idx;
+    hole.center     = center_pt;
+    hole.radius     = hole_radius_scaled;
+    hole.hole_area  = std::move(hole_area);
+    return hole;
+}
+
 } // namespace
 
 DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
@@ -142,9 +294,16 @@ DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
 
     const double hole_diameter_mm = region_config.random_edge_hole_diameter.value;
     const double hole_edge_gap_mm = region_config.random_edge_hole_edge_gap.value;
+    const int    duct_layers      = std::max(1, region_config.random_edge_hole_duct_layers.value);
+    const int    spawn_per_island = std::max(0, region_config.random_edge_hole_duct_spawn_per_island.value);
 
     uint64_t next_id = 1;
 
+    // Active link indices into plan.links.
+    std::vector<size_t> active_links;
+
+    // Iterate bottom -> top (by increasing layer_id).
+    // layers are in increasing order but may be offset; we still use their own id.
     for (size_t layer_idx = 0; layer_idx < layers.size(); ++layer_idx) {
         const Layer *layer = layers[layer_idx];
         if (layer == nullptr)
@@ -153,25 +312,106 @@ DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
         const int layer_id = int(layer->id());
         const ExPolygons &islands = layer->lslices;
 
+        // Gather per-layer placed list (for overlap checks) from plan.holes_by_layer[layer_id].
+        std::vector<DuctHole2D> already_placed;
+        if (layer_id >= 0 && size_t(layer_id) < plan.holes_by_layer.size())
+            already_placed = plan.holes_by_layer[size_t(layer_id)];
+
+        // 1) Extend active links that ended on layer_id - 1.
+        for (size_t ai = 0; ai < active_links.size(); /*increment inside*/) {
+            const size_t link_idx = active_links[ai];
+            DuctLink &link = plan.links[link_idx];
+            if (!link.is_active()) {
+                active_links.erase(active_links.begin() + ai);
+                continue;
+            }
+            if (link.last_layer_id() != layer_id - 1) {
+                ++ai;
+                continue;
+            }
+
+            // If we've already reached configured length, complete now.
+            const int current_len = int(link.holes.size());
+            if (current_len >= duct_layers) {
+                link.status = DuctLinkStatus::CompletedValid;
+                active_links.erase(active_links.begin() + ai);
+                continue;
+            }
+
+            uint64_t salt = 0;
+            salt = hash_combine_u64(salt, uint64_t(link.id));
+            salt = hash_combine_u64(salt, uint64_t(layer_id));
+            salt = hash_combine_point(salt, link.last_hole().center);
+
+            auto hole = extend_hole_to_next_layer(islands, layer_id, link.last_hole(), hole_diameter_mm, hole_edge_gap_mm, already_placed);
+            if (!hole) {
+                link.status = DuctLinkStatus::CompletedInvalid;
+                active_links.erase(active_links.begin() + ai);
+                continue;
+            }
+
+            link.holes.push_back(*hole);
+            link.end_layer = layer_id;
+
+            if (layer_id >= 0 && size_t(layer_id) < plan.holes_by_layer.size())
+                plan.holes_by_layer[size_t(layer_id)].push_back(*hole);
+            already_placed.push_back(std::move(*hole));
+
+            // Complete if length reached.
+            if (int(link.holes.size()) >= duct_layers) {
+                link.status = DuctLinkStatus::CompletedValid;
+                active_links.erase(active_links.begin() + ai);
+                continue;
+            }
+
+            ++ai;
+        }
+
+        // 2) Spawn new links per island.
         for (size_t island_idx = 0; island_idx < islands.size(); ++island_idx) {
             Polygon ref_contour = islands[island_idx].contour;
             ref_contour.make_counter_clockwise();
 
-            auto hole = make_random_edge_hole(ref_contour, layer_id, island_idx, hole_diameter_mm, hole_edge_gap_mm);
-            if (!hole)
-                continue;
+            for (int spawn_idx = 0; spawn_idx < spawn_per_island; ++spawn_idx) {
+                // Deterministic multi-spawn: salt the RNG seed by spawn_idx (plus a stable contour signature already in make_random_edge_hole).
+                const uint64_t salt = hash_combine_u64(hash_combine_u64(0, uint64_t(spawn_idx)), 0xBADC0FFEEULL);
+                auto hole = make_random_edge_hole(ref_contour, layer_id, island_idx, hole_diameter_mm, hole_edge_gap_mm, salt);
+                if (!hole)
+                    continue;
 
-            // One DuctLink per hole for now (single-layer). This scaffolds multi-layer ducts later.
-            DuctLink link;
-            link.id          = next_id++;
-            link.start_layer = layer_id;
-            link.end_layer   = layer_id;
-            link.holes.push_back(*hole);
-            plan.links.emplace_back(std::move(link));
+                // Avoid overlapping with holes already placed on this layer.
+                const coord_t clearance = coord_t(scale_(0.05));
+                if (hole_overlaps_any(hole->center, hole->radius, already_placed, clearance))
+                    continue;
 
-            if (layer_id >= 0 && size_t(layer_id) < plan.holes_by_layer.size())
-                plan.holes_by_layer[size_t(layer_id)].push_back(std::move(*hole));
+                DuctLink link;
+                link.id          = next_id++;
+                link.start_layer = layer_id;
+                link.end_layer   = layer_id;
+                link.status      = DuctLinkStatus::Active;
+                link.holes.push_back(*hole);
+
+                plan.links.emplace_back(std::move(link));
+                const size_t new_link_idx = plan.links.size() - 1;
+                active_links.push_back(new_link_idx);
+
+                if (layer_id >= 0 && size_t(layer_id) < plan.holes_by_layer.size())
+                    plan.holes_by_layer[size_t(layer_id)].push_back(*hole);
+                already_placed.push_back(std::move(*hole));
+
+                // If ducts are configured to be 1 layer long, complete immediately.
+                if (duct_layers <= 1) {
+                    plan.links[new_link_idx].status = DuctLinkStatus::CompletedValid;
+                    active_links.pop_back();
+                }
+            }
         }
+    }
+
+    // Any links still active at the end (we hit top layers) are considered completed+valid.
+    for (size_t link_idx : active_links) {
+        if (link_idx < plan.links.size() && plan.links[link_idx].is_active())
+            plan.links[link_idx].status = DuctLinkStatus::CompletedValid;
     }
 
     return plan;
