@@ -242,6 +242,7 @@ static std::optional<DuctHole2D> extend_hole_to_next_layer(const ExPolygons &isl
     hole.island_idx = island_idx;
     hole.center     = center_pt;
     hole.radius     = hole_radius_scaled;
+    hole.hole_contour = circle;
     hole.hole_area  = std::move(hole_area);
     return hole;
 }
@@ -253,7 +254,8 @@ std::optional<DuctHole2D> DuctLink::spawn_first_hole_at(const Polygon &island_co
                                                         size_t         island_idx,
                                                         const Point   &center,
                                                         int            duct_layers,
-                                                        double         hole_diameter_mm)
+                                                        double         hole_diameter_mm,
+                                                        double         layer_height_mm)
 {
     if (!this->is_active())
         return std::nullopt;
@@ -288,14 +290,14 @@ std::optional<DuctHole2D> DuctLink::spawn_first_hole_at(const Polygon &island_co
     hole.island_idx = island_idx;
     hole.center     = center;
     hole.radius     = hole_radius_scaled;
+    hole.layer_height_mm = layer_height_mm;
+    hole.add_single_hole_wall = false;
+    hole.hole_contour = circle;
     hole.hole_area  = std::move(hole_area);
 
     this->start_layer = layer_id;
     this->end_layer   = layer_id;
     this->holes.push_back(hole);
-
-    if (duct_layers <= 1)
-        this->status = DuctLinkStatus::CompletedValid;
 
     return hole;
 }
@@ -305,16 +307,11 @@ std::optional<DuctHole2D> DuctLink::advance_on_layer(const ExPolygons           
                                                      int                            duct_layers,
                                                      double                         hole_diameter_mm,
                                                      double                         hole_edge_gap_mm,
-                                                     const std::vector<DuctHole2D> &already_placed_this_layer)
+                                                     const std::vector<DuctHole2D> &already_placed_this_layer,
+                                                     double                         layer_height_mm)
 {
     if (!this->is_active())
         return std::nullopt;
-
-    // If we've already reached configured length, complete now.
-    if (duct_layers > 0 && int(this->holes.size()) >= duct_layers) {
-        this->status = DuctLinkStatus::CompletedValid;
-        return std::nullopt;
-    }
 
     // Only extend one layer at a time.
     if (this->last_layer_id() != layer_id - 1)
@@ -326,18 +323,113 @@ std::optional<DuctHole2D> DuctLink::advance_on_layer(const ExPolygons           
         return std::nullopt;
     }
 
-    auto hole = extend_hole_to_next_layer(islands, layer_id, this->last_hole(), hole_diameter_mm, hole_edge_gap_mm, already_placed_this_layer);
-    if (!hole) {
+    // Phase 1: straight duct section.
+    if (int(this->holes.size()) < duct_layers) {
+        auto hole = extend_hole_to_next_layer(islands, layer_id, this->last_hole(), hole_diameter_mm, hole_edge_gap_mm, already_placed_this_layer);
+        if (!hole) {
+            this->status = DuctLinkStatus::CompletedInvalid;
+            return std::nullopt;
+        }
+        hole->layer_height_mm = layer_height_mm;
+        hole->add_single_hole_wall = false;
+
+        this->holes.push_back(*hole);
+        this->end_layer = layer_id;
+        return hole;
+    }
+
+    // Phase 2: injection port taper.
+    // Stop once the inner diameter reaches 0.5mm (radius 0.25mm).
+    constexpr double kTargetInnerDiameterMm = 0.5;
+    constexpr double kOverfillFactor        = 1.2;
+    const double     target_radius_mm       = 0.5 * kTargetInnerDiameterMm;
+
+    const double prev_radius_mm = unscale<double>(this->last_hole().radius);
+    if (prev_radius_mm <= 0.0 || layer_height_mm <= 0.0) {
         this->status = DuctLinkStatus::CompletedInvalid;
         return std::nullopt;
     }
 
-    this->holes.push_back(*hole);
+    double next_radius_mm = prev_radius_mm - layer_height_mm;
+    if (next_radius_mm < target_radius_mm)
+        next_radius_mm = target_radius_mm;
+
+    const coord_t next_radius_scaled = coord_t(scale_(next_radius_mm));
+    if (next_radius_scaled <= 0) {
+        this->status = DuctLinkStatus::CompletedInvalid;
+        return std::nullopt;
+    }
+
+    if (islands.empty()) {
+        this->status = DuctLinkStatus::CompletedInvalid;
+        return std::nullopt;
+    }
+
+    const size_t island_idx = pick_best_island_for_prev_center(islands, this->last_hole().center);
+    if (island_idx == size_t(-1) || island_idx >= islands.size()) {
+        this->status = DuctLinkStatus::CompletedInvalid;
+        return std::nullopt;
+    }
+
+    Polygon contour = islands[island_idx].contour;
+    contour.make_counter_clockwise();
+    if (!contour.is_valid()) {
+        this->status = DuctLinkStatus::CompletedInvalid;
+        return std::nullopt;
+    }
+
+    // Overlap avoidance within the layer.
+    const coord_t clearance = coord_t(scale_(0.05));
+    if (hole_overlaps_any(this->last_hole().center, next_radius_scaled, already_placed_this_layer, clearance)) {
+        this->status = DuctLinkStatus::CompletedInvalid;
+        return std::nullopt;
+    }
+
+    const double circle_error = std::min<double>(scale_(0.02), 0.25 * double(next_radius_scaled));
+    Polygon      circle       = make_circle(next_radius_scaled, circle_error);
+    circle.translate(this->last_hole().center);
+
+    for (const Point &p : circle.points) {
+        if (!contour.contains(p)) {
+            this->status = DuctLinkStatus::CompletedInvalid;
+            return std::nullopt;
+        }
+    }
+
+    ExPolygons hole_area;
+    hole_area.emplace_back(ExPolygon(circle));
+
+    DuctHole2D hole;
+    hole.layer_id             = layer_id;
+    hole.island_idx           = island_idx;
+    hole.center               = this->last_hole().center;
+    hole.radius               = next_radius_scaled;
+    hole.layer_height_mm      = layer_height_mm;
+    hole.add_single_hole_wall = true;
+    hole.hole_contour         = circle;
+    hole.hole_area            = std::move(hole_area);
+
+    this->holes.push_back(hole);
     this->end_layer = layer_id;
 
-    // Complete if length reached.
-    if (duct_layers > 0 && int(this->holes.size()) >= duct_layers)
+    const bool finished = next_radius_mm <= target_radius_mm + 1e-9;
+    if (finished) {
+        // Compute injection volume from the planned void volume (straight + taper), then overfill.
+        double volume_mm3 = 0.0;
+        for (const DuctHole2D &h : this->holes) {
+            const double r_mm = unscale<double>(h.radius);
+            if (r_mm <= 0.0 || h.layer_height_mm <= 0.0)
+                continue;
+            volume_mm3 += M_PI * r_mm * r_mm * h.layer_height_mm;
+        }
+        volume_mm3 *= kOverfillFactor;
+
+        if (!this->injection.has_value()) {
+            this->injection = DuctInjectionParams{layer_id, hole.center, volume_mm3};
+        }
+
         this->status = DuctLinkStatus::CompletedValid;
+    }
 
     return hole;
 }
@@ -356,6 +448,7 @@ DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
             max_layer_id = std::max(max_layer_id, int(layer->id()));
     }
     plan.holes_by_layer.resize(max_layer_id >= 0 ? size_t(max_layer_id + 1) : 0);
+    plan.injections_by_layer.resize(plan.holes_by_layer.size());
 
     if (!region_config.random_edge_hole_enable)
         return plan;
@@ -393,10 +486,16 @@ DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
                 active_links.erase(active_links.begin() + ai);
                 continue;
             }
-            if (auto hole = link.advance_on_layer(islands, layer_id, duct_layers, hole_diameter_mm, hole_edge_gap_mm, already_placed); hole) {
+            if (auto hole = link.advance_on_layer(islands, layer_id, duct_layers, hole_diameter_mm, hole_edge_gap_mm, already_placed, layer->height); hole) {
                 if (layer_id >= 0 && size_t(layer_id) < plan.holes_by_layer.size())
                     plan.holes_by_layer[size_t(layer_id)].push_back(*hole);
                 already_placed.push_back(std::move(*hole));
+            }
+
+            if (link.injection && !link.injection_registered_in_plan && link.injection->layer_id == layer_id) {
+                if (layer_id >= 0 && size_t(layer_id) < plan.injections_by_layer.size())
+                    plan.injections_by_layer[size_t(layer_id)].push_back(link_idx);
+                link.injection_registered_in_plan = true;
             }
 
             if (!link.is_active()) {
@@ -428,7 +527,7 @@ DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
                 DuctLink link;
                 link.id          = next_id++;
                 link.status      = DuctLinkStatus::Active;
-                auto hole = link.spawn_first_hole_at(ref_contour, layer_id, island_idx, *center, duct_layers, hole_diameter_mm);
+                auto hole = link.spawn_first_hole_at(ref_contour, layer_id, island_idx, *center, duct_layers, hole_diameter_mm, layer->height);
                 if (!hole)
                     continue;
 

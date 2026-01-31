@@ -55,6 +55,34 @@ struct RandomEdgeHolePlacement
     ExPolygons hole_area;    // filled disk area used to carve infill (diff_ex)
 };
 
+static ExtrusionLoop *make_single_hole_wall_loop(const Polygon &hole_contour,
+                                                 double         mm3_per_mm,
+                                                 float          width,
+                                                 float          height,
+                                                 int            inset_idx)
+{
+    if (hole_contour.points.size() < 3)
+        return nullptr;
+
+    Points pts = hole_contour.points;
+    if (pts.empty())
+        return nullptr;
+    pts.push_back(pts.front());
+    Polyline pl(std::move(pts));
+    if (!pl.is_valid())
+        return nullptr;
+
+    ExtrusionPath path(erPerimeter, mm3_per_mm, width, height);
+    path.polyline  = std::move(pl);
+    path.inset_idx = inset_idx;
+
+    auto *loop = new ExtrusionLoop(elrHole);
+    loop->paths.emplace_back(std::move(path));
+    loop->inset_idx = inset_idx;
+    loop->make_clockwise();
+    return loop;
+}
+
 static void reverse_order_only(ExtrusionEntityCollection &coll)
 {
     std::reverse(coll.entities.begin(), coll.entities.end());
@@ -1617,6 +1645,9 @@ void PerimeterGenerator::process_classic()
         ExPolygons top_fills;
         ExPolygons fill_clip;
         ExPolygons hole_area_all;
+        ExPolygons hole_area_fullhole;
+        ExPolygons hole_area_port_only;
+        std::vector<const DuctHole2D *> hole_walls;
         // Prefer planned holes from the DuctLink prepass.
         if (this->duct_holes != nullptr && !this->duct_holes->empty() && !last.empty()) {
             size_t holes_considered = 0;
@@ -1632,6 +1663,12 @@ void PerimeterGenerator::process_classic()
                 }
                 if (inside)
                     hole_area_all.insert(hole_area_all.end(), dh.hole_area.begin(), dh.hole_area.end());
+                if (inside && dh.add_single_hole_wall) {
+                    hole_area_port_only.insert(hole_area_port_only.end(), dh.hole_area.begin(), dh.hole_area.end());
+                    hole_walls.push_back(&dh);
+                } else if (inside) {
+                    hole_area_fullhole.insert(hole_area_fullhole.end(), dh.hole_area.begin(), dh.hole_area.end());
+                }
                 if (inside)
                     ++holes_used;
             }
@@ -1646,8 +1683,8 @@ void PerimeterGenerator::process_classic()
             }
         }
         // NOTE: Legacy fallback intentionally removed. Holes are driven exclusively by DuctLinkPlan now.
-        if (!hole_area_all.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole)
-            last = diff_ex(last, hole_area_all);
+        if (!hole_area_fullhole.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole)
+            last = diff_ex(last, hole_area_fullhole);
         if (loop_number >= 0) {
             // In case no perimeters are to be generated, loop_number will equal to -1.
             std::vector<PerimeterGeneratorLoops> contours(loop_number+1);    // depth => loops
@@ -1871,6 +1908,22 @@ void PerimeterGenerator::process_classic()
             if (!hole_area_all.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::CutWalls) {
                 // Cut the hole out of existing wall paths without generating hole walls.
                 clip_entities_by_hole(entities, hole_area_all);
+            } else if (!hole_area_port_only.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole) {
+                // FullHole mode does not apply to injection-port layers; cut those walls explicitly.
+                clip_entities_by_hole(entities, hole_area_port_only);
+            }
+
+            // Injection-port layers: add exactly one hole wall loop per hole.
+            if (!hole_walls.empty()) {
+                const float wall_width  = float(this->perimeter_flow.width());
+                const float wall_height = float(layer_height);
+                constexpr int kHoleWallInsetIdx = 1000;
+                for (const DuctHole2D *dh : hole_walls) {
+                    if (dh == nullptr)
+                        continue;
+                    if (ExtrusionLoop *loop = make_single_hole_wall_loop(dh->hole_contour, m_mm3_per_mm, wall_width, wall_height, kHoleWallInsetIdx))
+                        entities.entities.push_back(loop);
+                }
             }
 
             // if brim will be printed, reverse the order of perimeters so that
@@ -2615,6 +2668,9 @@ void PerimeterGenerator::process_arachne()
         Arachne::WallToolPathsParams input_params_tmp = input_params;
         
         ExPolygons hole_area_all;
+        ExPolygons hole_area_fullhole;
+        ExPolygons hole_area_port_only;
+        std::vector<const DuctHole2D *> hole_walls;
         Polygons last_p = to_polygons(last);
         // Prefer planned holes from the DuctLink prepass.
         if (this->duct_holes != nullptr && !this->duct_holes->empty() && !last.empty()) {
@@ -2631,6 +2687,12 @@ void PerimeterGenerator::process_arachne()
                 }
                 if (inside)
                     hole_area_all.insert(hole_area_all.end(), dh.hole_area.begin(), dh.hole_area.end());
+                if (inside && dh.add_single_hole_wall) {
+                    hole_area_port_only.insert(hole_area_port_only.end(), dh.hole_area.begin(), dh.hole_area.end());
+                    hole_walls.push_back(&dh);
+                } else if (inside) {
+                    hole_area_fullhole.insert(hole_area_fullhole.end(), dh.hole_area.begin(), dh.hole_area.end());
+                }
                 if (inside)
                     ++holes_used;
             }
@@ -2645,10 +2707,10 @@ void PerimeterGenerator::process_arachne()
             }
         }
         // NOTE: Legacy fallback intentionally removed. Holes are driven exclusively by DuctLinkPlan now.
-        if (!hole_area_all.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole) {
+        if (!hole_area_fullhole.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole) {
             // Carve the hole into the outline BEFORE generating Arachne walls,
             // so Arachne generates all wall loops around it.
-            last = diff_ex(last, hole_area_all);
+            last = diff_ex(last, hole_area_fullhole);
             last_p = to_polygons(last);
         }
         Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(loop_number + 1),
@@ -2963,6 +3025,22 @@ void PerimeterGenerator::process_arachne()
             if (!hole_area_all.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::CutWalls) {
                 // Cut the hole out of existing wall paths without generating hole walls.
                 clip_entities_by_hole(extrusion_coll, hole_area_all);
+            } else if (!hole_area_port_only.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole) {
+                // FullHole mode does not apply to injection-port layers; cut those walls explicitly.
+                clip_entities_by_hole(extrusion_coll, hole_area_port_only);
+            }
+
+            // Injection-port layers: add exactly one hole wall loop per hole.
+            if (!hole_walls.empty()) {
+                const float wall_width  = float(this->perimeter_flow.width());
+                const float wall_height = float(layer_height);
+                constexpr int kHoleWallInsetIdx = 1000;
+                for (const DuctHole2D *dh : hole_walls) {
+                    if (dh == nullptr)
+                        continue;
+                    if (ExtrusionLoop *loop = make_single_hole_wall_loop(dh->hole_contour, m_mm3_per_mm, wall_width, wall_height, kHoleWallInsetIdx))
+                        extrusion_coll.entities.push_back(loop);
+                }
             }
             this->loops->append(extrusion_coll);
         }

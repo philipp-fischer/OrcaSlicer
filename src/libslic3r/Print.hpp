@@ -440,6 +440,7 @@ public:
 
     // DuctLink prepass output (read-only during perimeters).
     const std::vector<DuctHole2D> &duct_holes_for_layer(int layer_id) const;
+    std::vector<DuctInjectionParams> duct_injections_for_layer(int layer_id) const;
 
     // Called by make_perimeters()
     void slice();

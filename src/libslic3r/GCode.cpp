@@ -5083,6 +5083,35 @@ LayerResult GCode::process_layer(
                     }
                     // ironing
                     gcode += this->extrude_infill(print,by_region_specific, true);
+
+                    // Orca: DuctLink injection event (finishes the injection port).
+                    // Emit per-object-instance, after perimeters/infill are finished for this layer.
+                    {
+                        const std::vector<DuctInjectionParams> injections = instance_to_print.print_object.duct_injections_for_layer(layer.id());
+                        if (!injections.empty()) {
+                            const Extruder *extruder = m_writer.filament();
+                            if (extruder != nullptr && extruder->filament_diameter() > 0.0) {
+                                const double filament_area = M_PI * sqr(0.5 * extruder->filament_diameter());
+                                constexpr double kInjectionFeedrateMmPerMin = 600.0;
+                                constexpr double kInjectionPlungeMm = 0.05;
+                                constexpr double kInjectionNudgeMm  = 0.01;
+                                for (const DuctInjectionParams &inj : injections) {
+                                    if (inj.volume_mm3 <= 0.0)
+                                        continue;
+                                    const double e_mm = inj.volume_mm3 / filament_area;
+                                    gcode += this->travel_to(inj.center, erNone, "ductlink: move to port center");
+                                    gcode += this->unretract();
+                                    gcode += m_writer.set_speed(kInjectionFeedrateMmPerMin, "ductlink: inject");
+                                    const Vec2d  xy       = this->point_to_gcode(inj.center);
+                                    const double z_plunge = std::max(0.0, print_z - kInjectionPlungeMm);
+                                    // Add a tiny XY nudge so the move is classified as Extrude (and visible in the viewer),
+                                    // while also pushing down into the port to improve sealing.
+                                    gcode += m_writer.extrude_to_xyz(Vec3d(xy(0) + kInjectionNudgeMm, xy(1), z_plunge), e_mm, "ductlink: inject");
+                                    gcode += m_writer.travel_to_xyz(Vec3d(xy(0), xy(1), print_z), "ductlink: return to layer z");
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (this->config().gcode_label_objects) {

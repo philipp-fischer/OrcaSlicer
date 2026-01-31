@@ -91,6 +91,25 @@ const std::vector<DuctHole2D> &PrintObject::duct_holes_for_layer(int layer_id) c
     return holes;
 }
 
+std::vector<DuctInjectionParams> PrintObject::duct_injections_for_layer(int layer_id) const
+{
+    std::vector<DuctInjectionParams> out;
+    const auto &link_indices = m_ductlink_plan.injection_links_for_layer(layer_id);
+    if (link_indices.empty())
+        return out;
+
+    out.reserve(link_indices.size());
+    for (const size_t idx : link_indices) {
+        if (idx >= m_ductlink_plan.links.size())
+            continue;
+        const DuctLink &link = m_ductlink_plan.links[idx];
+        if (!link.injection || link.injection->layer_id != layer_id)
+            continue;
+        out.push_back(*link.injection);
+    }
+    return out;
+}
+
 // Constructor is called from the main thread, therefore all Model / ModelObject / ModelIntance data are valid.
 PrintObject::PrintObject(Print* print, ModelObject* model_object, const Transform3d& trafo, PrintInstances&& instances) :
     PrintObjectBaseWithState(print, model_object),
