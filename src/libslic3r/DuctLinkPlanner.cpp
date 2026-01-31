@@ -307,6 +307,7 @@ std::optional<DuctHole2D> DuctLink::advance_on_layer(const ExPolygons           
                                                      int                            duct_layers,
                                                      double                         hole_diameter_mm,
                                                      double                         hole_edge_gap_mm,
+                                                     double                         port_wall_width_mm,
                                                      const std::vector<DuctHole2D> &already_placed_this_layer,
                                                      double                         layer_height_mm)
 {
@@ -339,10 +340,14 @@ std::optional<DuctHole2D> DuctLink::advance_on_layer(const ExPolygons           
     }
 
     // Phase 2: injection port taper.
-    // Stop once the inner diameter reaches 0.5mm (radius 0.25mm).
-    constexpr double kTargetInnerDiameterMm = 0.5;
+    // Stop once the FREE inner diameter reaches 0.5mm.
+    // Note: we are generating a single wall along hole_contour; the printed wall has width, so
+    // the free opening is roughly (2 * radius_mm - wall_width_mm). Therefore target radius is:
+    //   radius_target = 0.5 * target_inner_diam + 0.5 * wall_width
+    constexpr double kTargetFreeInnerDiameterMm = 0.5;
     constexpr double kOverfillFactor        = 1.2;
-    const double     target_radius_mm       = 0.5 * kTargetInnerDiameterMm;
+    const double     wall_width_mm          = std::max(0.0, port_wall_width_mm);
+    const double     target_radius_mm       = 0.5 * kTargetFreeInnerDiameterMm + 0.5 * wall_width_mm;
 
     const double prev_radius_mm = unscale<double>(this->last_hole().radius);
     if (prev_radius_mm <= 0.0 || layer_height_mm <= 0.0) {
@@ -353,6 +358,8 @@ std::optional<DuctHole2D> DuctLink::advance_on_layer(const ExPolygons           
     double next_radius_mm = prev_radius_mm - layer_height_mm;
     if (next_radius_mm < target_radius_mm)
         next_radius_mm = target_radius_mm;
+    if (next_radius_mm > prev_radius_mm)
+        next_radius_mm = prev_radius_mm;
 
     const coord_t next_radius_scaled = coord_t(scale_(next_radius_mm));
     if (next_radius_scaled <= 0) {
@@ -437,7 +444,7 @@ std::optional<DuctHole2D> DuctLink::advance_on_layer(const ExPolygons           
 DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
                                                       const PrintRegionConfig &region_config,
                                                       const PrintObjectConfig & /*object_config*/,
-                                                      const PrintConfig & /*print_config*/)
+                                                      const PrintConfig &print_config)
 {
     DuctLinkPlan plan;
     // IMPORTANT: Layer::id() is not guaranteed to match the index inside PrintObject::m_layers
@@ -465,6 +472,14 @@ DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
 
     // Iterate bottom -> top (by increasing layer_id).
     // layers are in increasing order but may be offset; we still use their own id.
+    const size_t tool_id_for_width = 0;
+    const double nozzle_diameter_mm = (print_config.nozzle_diameter.size() > tool_id_for_width) ? print_config.nozzle_diameter.get_at(tool_id_for_width) : 0.0;
+    double port_wall_width_mm = 0.0;
+    if (nozzle_diameter_mm > 0.0)
+        port_wall_width_mm = region_config.get_abs_value("inner_wall_line_width", nozzle_diameter_mm);
+    if (port_wall_width_mm <= 0.0)
+        port_wall_width_mm = nozzle_diameter_mm;
+
     for (size_t layer_idx = 0; layer_idx < layers.size(); ++layer_idx) {
         const Layer *layer = layers[layer_idx];
         if (layer == nullptr)
@@ -486,7 +501,7 @@ DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
                 active_links.erase(active_links.begin() + ai);
                 continue;
             }
-            if (auto hole = link.advance_on_layer(islands, layer_id, duct_layers, hole_diameter_mm, hole_edge_gap_mm, already_placed, layer->height); hole) {
+            if (auto hole = link.advance_on_layer(islands, layer_id, duct_layers, hole_diameter_mm, hole_edge_gap_mm, port_wall_width_mm, already_placed, layer->height); hole) {
                 if (layer_id >= 0 && size_t(layer_id) < plan.holes_by_layer.size())
                     plan.holes_by_layer[size_t(layer_id)].push_back(*hole);
                 already_placed.push_back(std::move(*hole));

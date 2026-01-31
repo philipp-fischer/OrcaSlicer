@@ -67,6 +67,7 @@ public:
                                                int                            duct_layers,
                                                double                         hole_diameter_mm,
                                                double                         hole_edge_gap_mm,
+                                               double                         port_wall_width_mm,
                                                const std::vector<DuctHole2D> &already_placed_this_layer,
                                                double                         layer_height_mm);
 
