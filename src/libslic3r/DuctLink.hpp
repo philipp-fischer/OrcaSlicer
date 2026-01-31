@@ -25,6 +25,7 @@ struct DuctHole2D
     coord_t  radius = 0;              // scaled radius
     double   layer_height_mm = 0.0;   // unscaled, used for injection volume calculation
     bool     is_duct_start_layer = false;
+    int      duct_layer_idx_from_start = -1; // 0 for the first duct hole layer, increments upward
     bool     add_single_hole_wall = false;
     Polygon  hole_contour;           // circle boundary (for single-wall injection port layers)
     ExPolygons hole_area;             // filled disk area to carve (diff_ex / diff_pl)

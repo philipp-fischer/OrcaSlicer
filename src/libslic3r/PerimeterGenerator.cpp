@@ -55,6 +55,8 @@ struct RandomEdgeHolePlacement
     ExPolygons hole_area;    // filled disk area used to carve infill (diff_ex)
 };
 
+static constexpr int kDuctOverflowWellLayers = 2;
+
 static std::optional<ExPolygons> make_overflow_channel_area(const DuctHole2D                 &dh,
                                                             const ExPolygon                 &surface,
                                                             double                           channel_width_mm,
@@ -62,7 +64,10 @@ static std::optional<ExPolygons> make_overflow_channel_area(const DuctHole2D    
                                                             int                              loop_number,
                                                             RandomEdgeHoleOverflowMode       mode)
 {
-    if (!dh.is_duct_start_layer)
+    const bool in_overflow_band = (dh.duct_layer_idx_from_start >= 0) && (dh.duct_layer_idx_from_start < kDuctOverflowWellLayers);
+    if (!in_overflow_band)
+        return std::nullopt;
+    if (dh.add_single_hole_wall)
         return std::nullopt;
     if (mode == RandomEdgeHoleOverflowMode::Off)
         return std::nullopt;
@@ -1762,7 +1767,8 @@ void PerimeterGenerator::process_classic()
                 }
                 if (inside)
                     hole_area_all.insert(hole_area_all.end(), dh.hole_area.begin(), dh.hole_area.end());
-                if (inside && dh.is_duct_start_layer && this->config->random_edge_hole_overflow_mode != RandomEdgeHoleOverflowMode::Off) {
+                if (inside && dh.duct_layer_idx_from_start >= 0 && dh.duct_layer_idx_from_start < kDuctOverflowWellLayers &&
+                    this->config->random_edge_hole_overflow_mode != RandomEdgeHoleOverflowMode::Off) {
                     const double channel_width_mm = this->config->random_edge_hole_overflow_channel_width.value;
                     if (auto overflow = make_overflow_channel_area(dh, surface.expolygon, channel_width_mm, perimeter_spacing, loop_number,
                                                                    this->config->random_edge_hole_overflow_mode);
@@ -2800,7 +2806,8 @@ void PerimeterGenerator::process_arachne()
                 }
                 if (inside)
                     hole_area_all.insert(hole_area_all.end(), dh.hole_area.begin(), dh.hole_area.end());
-                if (inside && dh.is_duct_start_layer && this->config->random_edge_hole_overflow_mode != RandomEdgeHoleOverflowMode::Off) {
+                if (inside && dh.duct_layer_idx_from_start >= 0 && dh.duct_layer_idx_from_start < kDuctOverflowWellLayers &&
+                    this->config->random_edge_hole_overflow_mode != RandomEdgeHoleOverflowMode::Off) {
                     const double channel_width_mm = this->config->random_edge_hole_overflow_channel_width.value;
                     if (auto overflow = make_overflow_channel_area(dh, surface.expolygon, channel_width_mm, perimeter_spacing, loop_number,
                                                                    this->config->random_edge_hole_overflow_mode);

@@ -292,6 +292,7 @@ std::optional<DuctHole2D> DuctLink::spawn_first_hole_at(const Polygon &island_co
     hole.radius     = hole_radius_scaled;
     hole.layer_height_mm = layer_height_mm;
     hole.is_duct_start_layer = true;
+    hole.duct_layer_idx_from_start = 0;
     hole.add_single_hole_wall = false;
     hole.hole_contour = circle;
     hole.hole_area  = std::move(hole_area);
@@ -415,6 +416,7 @@ std::optional<DuctHole2D> DuctLink::advance_on_layer(const ExPolygons           
     hole.center               = this->last_hole().center;
     hole.radius               = next_radius_scaled;
     hole.layer_height_mm      = layer_height_mm;
+    hole.duct_layer_idx_from_start = int(this->holes.size());
     hole.add_single_hole_wall = true;
     hole.hole_contour         = circle;
     hole.hole_area            = std::move(hole_area);
