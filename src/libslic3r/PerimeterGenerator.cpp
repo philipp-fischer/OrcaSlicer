@@ -2,6 +2,7 @@
 #include "AABBTreeLines.hpp"
 #include "BridgeDetector.hpp"
 #include "ClipperUtils.hpp"
+#include "Clipper2ZUtils.hpp"
 #include "ExtrusionEntity.hpp"
 #include "ExtrusionEntityCollection.hpp"
 #include "Feature/FuzzySkin/FuzzySkin.hpp"
@@ -54,87 +55,168 @@ struct RandomEdgeHolePlacement
     ExPolygons hole_area;    // filled disk area used to carve infill (diff_ex)
 };
 
-static double polyline_param_by_closest_point_along(const Polyline &ref, const Point &p)
+static void reverse_order_only(ExtrusionEntityCollection &coll)
 {
-    // Returns a monotonic parameter in "distance along polyline" units.
-    // Used to keep cut fragments in execution order.
-    if (ref.points.size() < 2)
-        return 0.0;
+    std::reverse(coll.entities.begin(), coll.entities.end());
+}
 
-    double best_d2 = std::numeric_limits<double>::infinity();
-    double best_s  = 0.0;
+static Clipper2Lib_Z::Path64 polyline_to_zpath64_accum_len(const Polyline &subject)
+{
+    Clipper2Lib_Z::Path64 out;
+    if (subject.points.size() < 2)
+        return out;
 
-    double s0 = 0.0;
-    for (size_t i = 0; i + 1 < ref.points.size(); ++i) {
-        const Point a = ref.points[i];
-        const Point b = ref.points[i + 1];
-        const Vec2d v = (b - a).cast<double>();
-        const double l2 = v.squaredNorm();
-        if (l2 < 1e-12) {
-            continue;
+    size_t n = subject.points.size();
+    if (n < 2)
+        return out;
+
+    // Use accumulated distance along the polyline as Z, in fixed-point units.
+    // This is stable, monotonic, and robust to variable segment length.
+    constexpr double kZScale = 1024.0;
+    out.reserve(n);
+
+    double acc = 0.0;
+    out.emplace_back(subject.points[0].x(), subject.points[0].y(), int64_t(0));
+    for (size_t i = 1; i < n; ++i) {
+        acc += (subject.points[i] - subject.points[i - 1]).cast<double>().norm();
+        const int64_t z = static_cast<int64_t>(std::llround(acc * kZScale));
+        out.emplace_back(subject.points[i].x(), subject.points[i].y(), z);
+    }
+
+    return out;
+}
+
+static Clipper2Lib_Z::Paths64 expolygons_to_zpaths64_with_sentinel_z(const ExPolygons &clip, int64_t sentinel_z)
+{
+    Clipper2Lib_Z::Paths64 out;
+    out.reserve(std::accumulate(clip.begin(), clip.end(), size_t(0),
+        [](const size_t acc, const ExPolygon &expoly) { return acc + expoly.num_contours(); }));
+
+    for (const ExPolygon &expoly : clip) {
+        {
+            Clipper2Lib_Z::Path64 path;
+            path.reserve(expoly.contour.points.size());
+            for (const Point &p : expoly.contour.points)
+                path.emplace_back(p.x(), p.y(), sentinel_z);
+            out.emplace_back(std::move(path));
         }
-        const Vec2d ap = (p - a).cast<double>();
-        double t = ap.dot(v) / l2;
+        for (const Polygon &hole : expoly.holes) {
+            Clipper2Lib_Z::Path64 path;
+            path.reserve(hole.points.size());
+            for (const Point &p : hole.points)
+                path.emplace_back(p.x(), p.y(), sentinel_z);
+            out.emplace_back(std::move(path));
+        }
+    }
+
+    return out;
+}
+
+static Polylines diff_pl_2z_ordered(const Polyline &subject, const Clipper2Lib_Z::Paths64 &clip_zpaths, int64_t clip_sentinel_z)
+{
+    using namespace Clipper2Lib_Z;
+    Polylines out;
+
+    Path64 subj = polyline_to_zpath64_accum_len(subject);
+    if (subj.size() < 2 || clip_zpaths.empty())
+        return out;
+
+    Clipper64 c;
+    c.SetZCallback([clip_sentinel_z](const Point64 &e1bot, const Point64 &e1top,
+                                     const Point64 &e2bot, const Point64 &e2top, Point64 &pt) {
+        auto is_subject_edge = [clip_sentinel_z](const Point64 &a, const Point64 &b) {
+            return a.z != clip_sentinel_z && b.z != clip_sentinel_z;
+        };
+
+        const bool e1_subject = is_subject_edge(e1bot, e1top);
+        const bool e2_subject = is_subject_edge(e2bot, e2top);
+
+        // Prefer the tagged (subject) edge for interpolation. If ambiguous, keep existing.
+        const Point64 &sb = e1_subject ? e1bot : e2bot;
+        const Point64 &st = e1_subject ? e1top : e2top;
+        if (!(e1_subject || e2_subject)) {
+            pt.z = clip_sentinel_z;
+            return;
+        }
+
+        const double dx = double(st.x) - double(sb.x);
+        const double dy = double(st.y) - double(sb.y);
+        const double l2 = dx * dx + dy * dy;
+        if (l2 < 1e-12) {
+            pt.z = sb.z;
+            return;
+        }
+
+        const double px = double(pt.x) - double(sb.x);
+        const double py = double(pt.y) - double(sb.y);
+        double       t  = (px * dx + py * dy) / l2;
         if (t < 0.0)
             t = 0.0;
         else if (t > 1.0)
             t = 1.0;
-        const Vec2d proj = a.cast<double>() + t * v;
-        const Vec2d d    = p.cast<double>() - proj;
-        const double d2  = d.squaredNorm();
 
-        const double seg_len = std::sqrt(l2);
-        const double s = s0 + t * seg_len;
-        if (d2 < best_d2) {
-            best_d2 = d2;
-            best_s  = s;
-        }
+        const double z = double(sb.z) + (double(st.z) - double(sb.z)) * t;
+        pt.z           = static_cast<int64_t>(std::llround(z));
 
-        s0 += seg_len;
-    }
+        // If the other edge is also subject (self-intersection), keep the interpolated value from one edge.
+        (void)e2_subject;
+    });
 
-    return best_s;
-}
+    Paths64 subj_paths;
+    subj_paths.emplace_back(std::move(subj));
+    c.AddOpenSubject(subj_paths);
+    c.AddClip(clip_zpaths);
 
-static void order_fragments_by_reference(const Polyline &ref, Polylines &fragments)
-{
-    if (fragments.size() <= 1)
-        return;
+    Paths64 solution, solution_open;
+    c.Execute(ClipType::Difference, FillRule::NonZero, solution, solution_open);
 
-    struct FragKey {
-        double   s;
-        size_t   idx;
+    // Collect open output paths from both outputs (Clipper2 sometimes populates either).
+    std::vector<Path64> pieces;
+    pieces.reserve(solution.size() + solution_open.size());
+    for (auto &p : solution)
+        pieces.emplace_back(std::move(p));
+    for (auto &p : solution_open)
+        pieces.emplace_back(std::move(p));
+
+    struct PieceKey {
+        int64_t  z0;
+        Path64   path;
     };
-    std::vector<FragKey> keys;
-    keys.reserve(fragments.size());
+    std::vector<PieceKey> keyed;
+    keyed.reserve(pieces.size());
 
-    for (size_t i = 0; i < fragments.size(); ++i) {
-        Polyline &pl = fragments[i];
-        if (!pl.is_valid())
+    for (Path64 &p : pieces) {
+        if (p.size() < 2)
             continue;
-
-        const double s_first = polyline_param_by_closest_point_along(ref, pl.first_point());
-        const double s_last  = polyline_param_by_closest_point_along(ref, pl.last_point());
-        if (s_last + 1e-9 < s_first)
-            pl.reverse();
-
-        const double s0 = polyline_param_by_closest_point_along(ref, pl.first_point());
-        keys.push_back({s0, i});
+        if (p.front().z > p.back().z)
+            std::reverse(p.begin(), p.end());
+        keyed.push_back({p.front().z, std::move(p)});
     }
 
-    std::stable_sort(keys.begin(), keys.end(), [](const FragKey &a, const FragKey &b) { return a.s < b.s; });
+    std::stable_sort(keyed.begin(), keyed.end(), [](const PieceKey &a, const PieceKey &b) { return a.z0 < b.z0; });
 
-    Polylines ordered;
-    ordered.reserve(keys.size());
-    for (const FragKey &k : keys)
-        ordered.push_back(std::move(fragments[k.idx]));
-    fragments = std::move(ordered);
+    out.reserve(keyed.size());
+    for (PieceKey &k : keyed) {
+        Points pts;
+        pts.reserve(k.path.size());
+        for (const Point64 &zp : k.path)
+            pts.emplace_back(coord_t(zp.x), coord_t(zp.y));
+        Polyline pl(std::move(pts));
+        if (pl.is_valid())
+            out.emplace_back(std::move(pl));
+    }
+
+    return out;
 }
 
 static void clip_entities_by_hole(ExtrusionEntityCollection &coll, const ExPolygons &hole_area)
 {
     if (hole_area.empty() || coll.entities.empty())
         return;
+
+    // Prepare clip paths once per call.
+    constexpr int64_t kClipSentinelZ = std::numeric_limits<int64_t>::min() / 4;
+    const Clipper2Lib_Z::Paths64 clip_zpaths = expolygons_to_zpaths64_with_sentinel_z(hole_area, kClipSentinelZ);
 
     ExtrusionEntitiesPtr new_entities;
     new_entities.reserve(coll.entities.size());
@@ -157,36 +239,49 @@ static void clip_entities_by_hole(ExtrusionEntityCollection &coll, const ExPolyg
             auto *loop = static_cast<ExtrusionLoop *>(ee);
             const int inset_idx = loop->inset_idx;
 
+            // Keep fragments of a single loop grouped to preserve execution order through later
+            // wall ordering steps (outer/inner/IOI). Use ExtrusionMultiPath here (not ExtrusionEntityCollection),
+            // because perimeters extrusion does not handle collections (it would throw in GCode::extrude_entity()).
+            auto *group = new ExtrusionMultiPath();
+            group->inset_idx = inset_idx;
             for (const ExtrusionPath &p : loop->paths) {
-                Polylines clipped = diff_pl(Polylines{p.polyline}, hole_area);
-                order_fragments_by_reference(p.polyline, clipped);
+                Polylines clipped = diff_pl_2z_ordered(p.polyline, clip_zpaths, kClipSentinelZ);
                 for (Polyline &pl : clipped) {
                     if (!pl.is_valid())
                         continue;
-                    auto *out_path = new ExtrusionPath(std::move(pl), p);
-                    out_path->inset_idx = inset_idx;
-                    new_entities.push_back(out_path);
+                    ExtrusionPath out_path(std::move(pl), p);
+                    out_path.inset_idx = inset_idx;
+                    group->paths.emplace_back(std::move(out_path));
                 }
             }
 
             delete loop;
+            if (group->paths.empty())
+                delete group;
+            else
+                new_entities.push_back(group);
             continue;
         }
 
         if (auto *mp = dynamic_cast<ExtrusionMultiPath *>(ee); mp != nullptr) {
             const int inset_idx = mp->inset_idx;
+            auto *group = new ExtrusionMultiPath();
+            group->inset_idx = inset_idx;
             for (const ExtrusionPath &p : mp->paths) {
-                Polylines clipped = diff_pl(Polylines{p.polyline}, hole_area);
-                order_fragments_by_reference(p.polyline, clipped);
+                Polylines clipped = diff_pl_2z_ordered(p.polyline, clip_zpaths, kClipSentinelZ);
                 for (Polyline &pl : clipped) {
                     if (!pl.is_valid())
                         continue;
-                    auto *out_path = new ExtrusionPath(std::move(pl), p);
-                    out_path->inset_idx = inset_idx;
-                    new_entities.push_back(out_path);
+                    ExtrusionPath out_path(std::move(pl), p);
+                    out_path.inset_idx = inset_idx;
+                    group->paths.emplace_back(std::move(out_path));
                 }
             }
             delete mp;
+            if (group->paths.empty())
+                delete group;
+            else
+                new_entities.push_back(group);
             continue;
         }
 
@@ -200,17 +295,24 @@ static void clip_entities_by_hole(ExtrusionEntityCollection &coll, const ExPolyg
 
         const int inset_idx = path->inset_idx;
         ExtrusionPath template_path = *path;
-        Polylines clipped = diff_pl(Polylines{path->polyline}, hole_area);
+        Polylines clipped = diff_pl_2z_ordered(path->polyline, clip_zpaths, kClipSentinelZ);
         delete path;
 
-        order_fragments_by_reference(template_path.polyline, clipped);
+        if (clipped.empty())
+            continue;
+        auto *group = new ExtrusionMultiPath();
+        group->inset_idx = inset_idx;
         for (Polyline &pl : clipped) {
             if (!pl.is_valid())
                 continue;
-            auto *out_path = new ExtrusionPath(std::move(pl), template_path);
-            out_path->inset_idx = inset_idx;
-            new_entities.push_back(out_path);
+            ExtrusionPath out_path(std::move(pl), template_path);
+            out_path.inset_idx = inset_idx;
+            group->paths.emplace_back(std::move(out_path));
         }
+        if (group->paths.empty())
+            delete group;
+        else
+            new_entities.push_back(group);
     }
 
     coll.entities = std::move(new_entities);
@@ -1780,10 +1882,20 @@ void PerimeterGenerator::process_classic()
                 (this->layer_id == 0 &&
                     this->object_config->brim_type == BrimType::btOuterOnly &&
                     this->object_config->brim_width.value > 0))
-                entities.reverse();
+            {
+                // If the walls were cut into open fragments (CutWalls mode), keep fragment direction stable:
+                // only reverse the order of perimeters, not each fragment polyline.
+                if (!hole_area_all.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::CutWalls)
+                    reverse_order_only(entities);
+                else
+                    entities.reverse();
+            }
             // Orca: sandwich mode. Apply after 1st layer.
             else if ((this->config->wall_sequence == WallSequence::InnerOuterInner) && layer_id > 0){
-                entities.reverse(); // reverse all entities - order them from external to internal
+                if (!hole_area_all.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::CutWalls)
+                    reverse_order_only(entities);
+                else
+                    entities.reverse(); // reverse all entities - order them from external to internal
                 if(entities.entities.size()>2){ // 3 walls minimum needed to do inner outer inner ordering
                     int position = 0; // index to run the re-ordering for multiple external perimeters in a single island.
                     int arr_i, arr_j = 0;    // indexes to run through the walls in the for loops
