@@ -308,6 +308,8 @@ std::optional<DuctHole2D> DuctLink::advance_on_layer(const ExPolygons           
                                                      double                         hole_diameter_mm,
                                                      double                         hole_edge_gap_mm,
                                                      double                         port_wall_width_mm,
+                                                     double                         target_free_inner_diameter_mm,
+                                                     double                         injection_overfill_ratio,
                                                      const std::vector<DuctHole2D> &already_placed_this_layer,
                                                      double                         layer_height_mm)
 {
@@ -340,12 +342,12 @@ std::optional<DuctHole2D> DuctLink::advance_on_layer(const ExPolygons           
     }
 
     // Phase 2: injection port taper.
-    // Stop once the FREE inner diameter reaches 0.5mm.
+    // Stop once the FREE inner diameter reaches the requested target.
     // Note: we are generating a single wall along hole_contour; the printed wall has width, so
     // the free opening is roughly (2 * radius_mm - wall_width_mm). Therefore target radius is:
     //   radius_target = 0.5 * target_inner_diam + 0.5 * wall_width
-    constexpr double kTargetFreeInnerDiameterMm = 0.5;
-    constexpr double kOverfillFactor        = 1.2;
+    const double     kTargetFreeInnerDiameterMm = std::max(0.0, target_free_inner_diameter_mm);
+    const double     kOverfillFactor            = std::max(1.0, injection_overfill_ratio);
     const double     wall_width_mm          = std::max(0.0, port_wall_width_mm);
     const double     target_radius_mm       = 0.5 * kTargetFreeInnerDiameterMm + 0.5 * wall_width_mm;
 
@@ -464,6 +466,8 @@ DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
     const double hole_edge_gap_mm = region_config.random_edge_hole_edge_gap.value;
     const int    duct_layers      = std::max(1, region_config.random_edge_hole_duct_layers.value);
     const int    spawn_per_island = std::max(0, region_config.random_edge_hole_duct_spawn_per_island.value);
+    const double target_free_inner_diameter_mm = region_config.random_edge_hole_port_inner_diameter.value;
+    const double injection_overfill_ratio      = region_config.random_edge_hole_injection_overfill_ratio.value;
 
     uint64_t next_id = 1;
 
@@ -501,7 +505,10 @@ DuctLinkPlan DuctLinkPlanner::build_random_edge_holes(const LayerPtrs &layers,
                 active_links.erase(active_links.begin() + ai);
                 continue;
             }
-            if (auto hole = link.advance_on_layer(islands, layer_id, duct_layers, hole_diameter_mm, hole_edge_gap_mm, port_wall_width_mm, already_placed, layer->height); hole) {
+            if (auto hole = link.advance_on_layer(islands, layer_id, duct_layers, hole_diameter_mm, hole_edge_gap_mm,
+                                                  port_wall_width_mm, target_free_inner_diameter_mm, injection_overfill_ratio,
+                                                  already_placed, layer->height);
+                hole) {
                 if (layer_id >= 0 && size_t(layer_id) < plan.holes_by_layer.size())
                     plan.holes_by_layer[size_t(layer_id)].push_back(*hole);
                 already_placed.push_back(std::move(*hole));

@@ -1129,6 +1129,9 @@ PRINT_CONFIG_CLASS_DEFINE(
     // Orca: ductlinks - cross-layer continuation controls.
     ((ConfigOptionInt,                  random_edge_hole_duct_spawn_per_island))
     ((ConfigOptionInt,                  random_edge_hole_duct_layers))
+    // Orca: ductlinks - injection port / injection tuning.
+    ((ConfigOptionFloat,                random_edge_hole_port_inner_diameter))
+    ((ConfigOptionFloat,                random_edge_hole_injection_overfill_ratio))
     ((ConfigOptionBool, alternate_extra_wall))
     ((ConfigOptionFloat, minimum_sparse_infill_area))
     ((ConfigOptionInt, solid_infill_filament))

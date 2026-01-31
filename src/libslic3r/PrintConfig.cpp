@@ -4616,6 +4616,27 @@ void PrintConfigDef::init_fff_params()
     def->max = 10000;
     def->set_default_value(new ConfigOptionInt(3));
 
+    def = this->add("random_edge_hole_port_inner_diameter", coFloat);
+    def->label = L("Random edge hole - Port inner diameter");
+    def->category = L("Quality");
+    def->tooltip = L("Target FREE inner diameter of the tapered injection port at the finishing layer. "
+                     "The planner accounts for wall width so the physical opening matches this value.");
+    def->sidetext = L("mm");
+    def->mode = comAdvanced;
+    def->min = 0.1;
+    def->max = 10.;
+    def->set_default_value(new ConfigOptionFloat(0.5));
+
+    def = this->add("random_edge_hole_injection_overfill_ratio", coFloat);
+    def->label = L("Random edge hole - Injection overfill ratio");
+    def->category = L("Quality");
+    def->tooltip = L("Multiplier applied to the computed duct void volume when injecting filament. "
+                     "For example, 1.2 means +20% overfill.");
+    def->mode = comAdvanced;
+    def->min = 1.0;
+    def->max = 5.0;
+    def->set_default_value(new ConfigOptionFloat(1.2));
+
     def = this->add("alternate_extra_wall", coBool);
     def->label = L("Alternate extra wall");
     def->category = L("Strength");

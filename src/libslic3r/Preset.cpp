@@ -3044,6 +3044,45 @@ Preset& PresetCollection::select_preset(size_t idx)
     if (idx >= m_presets.size())
         idx = first_visible_idx();
     m_idx_selected = idx;
+
+    // Orca: ensure newly introduced options exist in presets so GUI dirty/revert behaves normally.
+    // We intentionally create them in the preset config (not in the GUI read path).
+    if (m_type == Preset::TYPE_PRINT) {
+        auto ensure_print_option = [](DynamicPrintConfig &cfg, const char *key) {
+            if (cfg.option(key) == nullptr)
+                cfg.option(key, true); // create with default value from ConfigDef
+        };
+
+        DynamicPrintConfig &selected_cfg = m_presets[idx].config;
+        for (const char *k : {
+                 "random_edge_hole_enable",
+                 "random_edge_hole_mode",
+                 "random_edge_hole_diameter",
+                 "random_edge_hole_edge_gap",
+                 "random_edge_hole_duct_spawn_per_island",
+                 "random_edge_hole_duct_layers",
+                 // New ductlink controls.
+                 "random_edge_hole_port_inner_diameter",
+                 "random_edge_hole_injection_overfill_ratio",
+             })
+            ensure_print_option(selected_cfg, k);
+
+        if (const Preset *parent = this->get_selected_preset_parent(); parent != nullptr) {
+            DynamicPrintConfig &parent_cfg = const_cast<Preset *>(parent)->config;
+            for (const char *k : {
+                     "random_edge_hole_enable",
+                     "random_edge_hole_mode",
+                     "random_edge_hole_diameter",
+                     "random_edge_hole_edge_gap",
+                     "random_edge_hole_duct_spawn_per_island",
+                     "random_edge_hole_duct_layers",
+                     "random_edge_hole_port_inner_diameter",
+                     "random_edge_hole_injection_overfill_ratio",
+                 })
+                ensure_print_option(parent_cfg, k);
+        }
+    }
+
     m_edited_preset = m_presets[idx];
     update_saved_preset_from_current_preset();
     bool default_visible = ! m_default_suppressed || m_idx_selected < m_num_default_presets;

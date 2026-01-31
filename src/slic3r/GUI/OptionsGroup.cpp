@@ -620,15 +620,6 @@ void OptionsGroup::on_change_OG(const t_config_option_key& opt_id, const boost::
 
 Option ConfigOptionsGroup::get_option(const std::string& opt_key, int opt_index /*= -1*/)
 {
-    // New options may be missing from older presets / project configs.
-    // Ensure the option exists in the current config so later reads in reload_config()
-    // (get_config_value/config_value) won't dereference a null option pointer.
-    if (m_config != nullptr && !m_config->has(opt_key)) {
-        // m_config is stored as const to keep mutations clearly demarcated elsewhere.
-        // Here we intentionally create the missing option with its default value.
-        const_cast<DynamicPrintConfig*>(m_config)->option(opt_key, true);
-    }
-
 	std::string opt_id = opt_index == -1 ? opt_key : opt_key + "#" + std::to_string(opt_index);
 	std::pair<std::string, int> pair(opt_key, opt_index);
 	m_opt_map.emplace(opt_id, pair);
@@ -954,12 +945,6 @@ boost::any ConfigOptionsGroup::get_config_value(const DynamicPrintConfig& config
     // avoid dereferencing a null ConfigOptionDef and crashing on startup.
     if (opt == nullptr)
         return text_value;
-
-    // Newly added options may be missing from older presets / project configs.
-    // Ensure the option exists (created from defaults) before dereferencing config.option()/config.opt_*().
-    if (config.option(opt_key) == nullptr) {
-        const_cast<DynamicPrintConfig&>(config).option(opt_key, true);
-    }
 
     if (opt->nullable)
     {
