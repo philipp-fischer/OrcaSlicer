@@ -291,6 +291,7 @@ std::optional<DuctHole2D> DuctLink::spawn_first_hole_at(const Polygon &island_co
     hole.center     = center;
     hole.radius     = hole_radius_scaled;
     hole.layer_height_mm = layer_height_mm;
+    hole.is_duct_start_layer = true;
     hole.add_single_hole_wall = false;
     hole.hole_contour = circle;
     hole.hole_area  = std::move(hole_area);

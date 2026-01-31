@@ -3057,6 +3057,7 @@ Preset& PresetCollection::select_preset(size_t idx)
         for (const char *k : {
                  "random_edge_hole_enable",
                  "random_edge_hole_mode",
+                 "random_edge_hole_overflow_mode",
                  "random_edge_hole_diameter",
                  "random_edge_hole_edge_gap",
                  "random_edge_hole_duct_spawn_per_island",
@@ -3064,6 +3065,7 @@ Preset& PresetCollection::select_preset(size_t idx)
                  // New ductlink controls.
                  "random_edge_hole_port_inner_diameter",
                  "random_edge_hole_injection_overfill_ratio",
+                 "random_edge_hole_overflow_channel_width",
              })
             ensure_print_option(selected_cfg, k);
 
@@ -3072,12 +3074,14 @@ Preset& PresetCollection::select_preset(size_t idx)
             for (const char *k : {
                      "random_edge_hole_enable",
                      "random_edge_hole_mode",
+                     "random_edge_hole_overflow_mode",
                      "random_edge_hole_diameter",
                      "random_edge_hole_edge_gap",
                      "random_edge_hole_duct_spawn_per_island",
                      "random_edge_hole_duct_layers",
                      "random_edge_hole_port_inner_diameter",
                      "random_edge_hole_injection_overfill_ratio",
+                     "random_edge_hole_overflow_channel_width",
                  })
                 ensure_print_option(parent_cfg, k);
         }

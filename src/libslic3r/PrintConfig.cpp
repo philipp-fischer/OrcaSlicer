@@ -200,6 +200,13 @@ static t_config_enum_values s_keys_map_RandomEdgeHoleMode {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RandomEdgeHoleMode)
 
+static t_config_enum_values s_keys_map_RandomEdgeHoleOverflowMode {
+    { "off",         int(RandomEdgeHoleOverflowMode::Off) },
+    { "to_internal", int(RandomEdgeHoleOverflowMode::ToInternal) },
+    { "to_outside",  int(RandomEdgeHoleOverflowMode::ToOutside) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RandomEdgeHoleOverflowMode)
+
 static t_config_enum_values s_keys_map_InfillPattern {
     { "monotonic", ipMonotonic },
     { "monotonicline", ipMonotonicLine },
@@ -4578,6 +4585,21 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<RandomEdgeHoleMode>(RandomEdgeHoleMode::FullHole));
 
+    def = this->add("random_edge_hole_overflow_mode", coEnum);
+    def->label = L("Random edge hole - Overflow mode");
+    def->category = L("Quality");
+    def->tooltip = L("Create an overflow channel on the first duct layer so injected filament can escape. "
+                     "'To internal' connects to the closest internal/infill area. 'To outside' connects through the closest outer wall.");
+    def->enum_keys_map = &ConfigOptionEnum<RandomEdgeHoleOverflowMode>::get_enum_values();
+    def->enum_values.push_back("off");
+    def->enum_values.push_back("to_internal");
+    def->enum_values.push_back("to_outside");
+    def->enum_labels.push_back(L("Off"));
+    def->enum_labels.push_back(L("To internal"));
+    def->enum_labels.push_back(L("To outside"));
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<RandomEdgeHoleOverflowMode>(RandomEdgeHoleOverflowMode::Off));
+
     def = this->add("random_edge_hole_diameter", coFloat);
     def->label = L("Random edge hole - Diameter");
     def->category = L("Quality");
@@ -4636,6 +4658,16 @@ void PrintConfigDef::init_fff_params()
     def->min = 1.0;
     def->max = 5.0;
     def->set_default_value(new ConfigOptionFloat(1.2));
+
+    def = this->add("random_edge_hole_overflow_channel_width", coFloat);
+    def->label = L("Random edge hole - Overflow channel width");
+    def->category = L("Quality");
+    def->tooltip = L("Width of the overflow channel cut on the first duct layer.");
+    def->sidetext = L("mm");
+    def->mode = comAdvanced;
+    def->min = 0.1;
+    def->max = 10.0;
+    def->set_default_value(new ConfigOptionFloat(1.0));
 
     def = this->add("alternate_extra_wall", coBool);
     def->label = L("Alternate extra wall");

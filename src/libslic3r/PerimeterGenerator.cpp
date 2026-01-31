@@ -55,6 +55,104 @@ struct RandomEdgeHolePlacement
     ExPolygons hole_area;    // filled disk area used to carve infill (diff_ex)
 };
 
+static std::optional<ExPolygons> make_overflow_channel_area(const DuctHole2D                 &dh,
+                                                            const ExPolygon                 &surface,
+                                                            double                           channel_width_mm,
+                                                            coord_t                          perimeter_spacing,
+                                                            int                              loop_number,
+                                                            RandomEdgeHoleOverflowMode       mode)
+{
+    if (!dh.is_duct_start_layer)
+        return std::nullopt;
+    if (mode == RandomEdgeHoleOverflowMode::Off)
+        return std::nullopt;
+    if (channel_width_mm <= 0.0)
+        return std::nullopt;
+    if (!surface.contour.is_valid())
+        return std::nullopt;
+
+    const coord_t width_scaled = coord_t(scale_(channel_width_mm));
+    if (width_scaled <= 0)
+        return std::nullopt;
+
+    // Find the closest contour segment to use a stable normal direction.
+    const Polygon &contour = surface.contour;
+    const size_t   n       = contour.points.size();
+    if (n < 3)
+        return std::nullopt;
+
+    const Point proj = contour.point_projection(dh.center);
+    double best_seg_d2 = std::numeric_limits<double>::infinity();
+    size_t best_i = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const Point a = contour.points[i];
+        const Point b = contour.points[(i + 1) % n];
+        const Vec2d pa = (proj - a).cast<double>();
+        const Vec2d pb = (proj - b).cast<double>();
+        const Vec2d pm = (proj - ((a + b) / 2)).cast<double>();
+        const double d2 = std::min({pa.squaredNorm(), pb.squaredNorm(), pm.squaredNorm()});
+        if (d2 < best_seg_d2) {
+            best_seg_d2 = d2;
+            best_i      = i;
+        }
+    }
+
+    const Point a = contour.points[best_i];
+    const Point b = contour.points[(best_i + 1) % n];
+    Vec2d v = (b - a).cast<double>();
+    const double v_len = v.norm();
+    if (v_len < 1e-6)
+        return std::nullopt;
+
+    Vec2d nL(-v(1), v(0));
+    const double n_len = nL.norm();
+    if (n_len < 1e-9)
+        return std::nullopt;
+    nL /= n_len;
+
+    // For a CCW contour, left normal points inward.
+    const bool contour_ccw = contour.is_counter_clockwise();
+    Vec2d dir_in = contour_ccw ? nL : -nL;
+    Vec2d dir    = (mode == RandomEdgeHoleOverflowMode::ToInternal) ? dir_in : -dir_in;
+
+    // Channel starts at the hole boundary.
+    const Vec2d center = dh.center.cast<double>();
+    const Vec2d p0     = center + dir * double(dh.radius);
+
+    double L_scaled = 0.0;
+    if (mode == RandomEdgeHoleOverflowMode::ToInternal) {
+        const coord_t wall_band = coord_t((loop_number + 1) * perimeter_spacing);
+        L_scaled = double(wall_band + width_scaled);
+    } else {
+        // Extend through the outer wall and slightly beyond the object boundary.
+        const Vec2d d_to_proj = proj.cast<double>() - p0;
+        const double dist_to_boundary = std::max(0.0, d_to_proj.dot(dir));
+        L_scaled = dist_to_boundary + double(width_scaled) + 0.5 * double(width_scaled);
+    }
+
+    if (L_scaled <= 0.0)
+        return std::nullopt;
+
+    const Vec2d p1 = p0 + dir * L_scaled;
+    Polyline centerline({to_point_rounded(p0), to_point_rounded(p1)});
+    if (!centerline.is_valid())
+        return std::nullopt;
+
+    Polygons channel_polys = offset(centerline, float(0.5 * double(width_scaled)), ClipperLib::jtRound, DefaultLineMiterLimit, ClipperLib::etOpenRound);
+    if (channel_polys.empty())
+        return std::nullopt;
+
+    ExPolygons out;
+    out.reserve(channel_polys.size());
+    for (Polygon &p : channel_polys) {
+        if (p.is_valid())
+            out.emplace_back(ExPolygon(std::move(p)));
+    }
+    if (out.empty())
+        return std::nullopt;
+    return out;
+}
+
 static ExtrusionLoop *make_single_hole_wall_loop(const Polygon &hole_contour,
                                                  double         mm3_per_mm,
                                                  float          width,
@@ -1647,6 +1745,7 @@ void PerimeterGenerator::process_classic()
         ExPolygons hole_area_all;
         ExPolygons hole_area_fullhole;
         ExPolygons hole_area_port_only;
+        ExPolygons overflow_cut_area;
         std::vector<const DuctHole2D *> hole_walls;
         // Prefer planned holes from the DuctLink prepass.
         if (this->duct_holes != nullptr && !this->duct_holes->empty() && !last.empty()) {
@@ -1663,6 +1762,15 @@ void PerimeterGenerator::process_classic()
                 }
                 if (inside)
                     hole_area_all.insert(hole_area_all.end(), dh.hole_area.begin(), dh.hole_area.end());
+                if (inside && dh.is_duct_start_layer && this->config->random_edge_hole_overflow_mode != RandomEdgeHoleOverflowMode::Off) {
+                    const double channel_width_mm = this->config->random_edge_hole_overflow_channel_width.value;
+                    if (auto overflow = make_overflow_channel_area(dh, surface.expolygon, channel_width_mm, perimeter_spacing, loop_number,
+                                                                   this->config->random_edge_hole_overflow_mode);
+                        overflow) {
+                        overflow_cut_area.insert(overflow_cut_area.end(), overflow->begin(), overflow->end());
+                        hole_area_all.insert(hole_area_all.end(), overflow->begin(), overflow->end());
+                    }
+                }
                 if (inside && dh.add_single_hole_wall) {
                     hole_area_port_only.insert(hole_area_port_only.end(), dh.hole_area.begin(), dh.hole_area.end());
                     hole_walls.push_back(&dh);
@@ -1911,6 +2019,10 @@ void PerimeterGenerator::process_classic()
             } else if (!hole_area_port_only.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole) {
                 // FullHole mode does not apply to injection-port layers; cut those walls explicitly.
                 clip_entities_by_hole(entities, hole_area_port_only);
+            }
+            if (this->config->random_edge_hole_mode != RandomEdgeHoleMode::CutWalls && !overflow_cut_area.empty()) {
+                // Overflow channels are always "cut walls" semantics (no dedicated walls), even in FullHole mode.
+                clip_entities_by_hole(entities, overflow_cut_area);
             }
 
             // Injection-port layers: add exactly one hole wall loop per hole.
@@ -2670,6 +2782,7 @@ void PerimeterGenerator::process_arachne()
         ExPolygons hole_area_all;
         ExPolygons hole_area_fullhole;
         ExPolygons hole_area_port_only;
+        ExPolygons overflow_cut_area;
         std::vector<const DuctHole2D *> hole_walls;
         Polygons last_p = to_polygons(last);
         // Prefer planned holes from the DuctLink prepass.
@@ -2687,6 +2800,15 @@ void PerimeterGenerator::process_arachne()
                 }
                 if (inside)
                     hole_area_all.insert(hole_area_all.end(), dh.hole_area.begin(), dh.hole_area.end());
+                if (inside && dh.is_duct_start_layer && this->config->random_edge_hole_overflow_mode != RandomEdgeHoleOverflowMode::Off) {
+                    const double channel_width_mm = this->config->random_edge_hole_overflow_channel_width.value;
+                    if (auto overflow = make_overflow_channel_area(dh, surface.expolygon, channel_width_mm, perimeter_spacing, loop_number,
+                                                                   this->config->random_edge_hole_overflow_mode);
+                        overflow) {
+                        overflow_cut_area.insert(overflow_cut_area.end(), overflow->begin(), overflow->end());
+                        hole_area_all.insert(hole_area_all.end(), overflow->begin(), overflow->end());
+                    }
+                }
                 if (inside && dh.add_single_hole_wall) {
                     hole_area_port_only.insert(hole_area_port_only.end(), dh.hole_area.begin(), dh.hole_area.end());
                     hole_walls.push_back(&dh);
@@ -3028,6 +3150,10 @@ void PerimeterGenerator::process_arachne()
             } else if (!hole_area_port_only.empty() && this->config->random_edge_hole_mode == RandomEdgeHoleMode::FullHole) {
                 // FullHole mode does not apply to injection-port layers; cut those walls explicitly.
                 clip_entities_by_hole(extrusion_coll, hole_area_port_only);
+            }
+            if (this->config->random_edge_hole_mode != RandomEdgeHoleMode::CutWalls && !overflow_cut_area.empty()) {
+                // Overflow channels are always "cut walls" semantics (no dedicated walls), even in FullHole mode.
+                clip_entities_by_hole(extrusion_coll, overflow_cut_area);
             }
 
             // Injection-port layers: add exactly one hole wall loop per hole.
